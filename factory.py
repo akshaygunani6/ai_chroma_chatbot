@@ -1,0 +1,160 @@
+# factory.py
+"""
+Model & Service Factory.
+Reads from config.py and instantiates all the necessary
+services (LLMs, Embedders, DBs) for the application.
+"""
+import logging
+import config
+
+# --- Model & Service Imports ---
+from langchain_community.vectorstores import Chroma
+from langchain_community.embeddings import HuggingFaceEmbeddings
+from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+from groq import Groq
+try:
+    from sentence_transformers import CrossEncoder
+    CROSS_ENCODER_AVAILABLE = True
+except Exception:
+    CROSS_ENCODER_AVAILABLE = False
+try:
+    import spacy
+    SPACY_AVAILABLE = True
+    _spacy_nlp = None
+except Exception:
+    SPACY_AVAILABLE = False
+    _spacy_nlp = None
+
+# -------------------------
+# FACTORY FUNCTIONS
+# -------------------------
+
+def get_embedding_model():
+    """Builds the embedding model from config."""
+    logging.info(f"Loading embedding model: provider={config.EMBEDDING_CONFIG['provider']}, model={config.EMBEDDING_CONFIG['model_name']}")
+    
+    provider = config.EMBEDDING_CONFIG["provider"]
+    model_name = config.EMBEDDING_CONFIG["model_name"]
+    
+    if provider == "huggingface":
+        return HuggingFaceEmbeddings(
+            model_name=model_name,
+            model_kwargs={'device': config.EMBEDDING_CONFIG["device"]},
+            encode_kwargs={'normalize_embeddings': config.EMBEDDING_CONFIG["normalize_embeddings"]}
+        )
+    elif provider == "openai":
+        return OpenAIEmbeddings(
+            model=model_name,
+            api_key=config.EMBEDDING_CONFIG.get("api_key")
+        )
+    else:
+        raise ValueError(f"Unknown embedding provider: {provider}")
+
+def get_vector_store(embeddings):
+    """
+    Builds the vector store from config.
+    This version uses the correct, compatible LangChain embeddings object.
+    """
+    logging.info(f"Loading vector store: path={config.VECTOR_DB_CONFIG['path']}, collection={config.VECTOR_DB_CONFIG['collection_name']}")
+    
+    # --- THIS IS THE FIX ---
+    # We MUST pass the LangChain-compatible 'embeddings' object
+    db = Chroma(
+        collection_name=config.VECTOR_DB_CONFIG["collection_name"],
+        persist_directory=config.VECTOR_DB_CONFIG["path"],
+        embedding_function=embeddings  # <-- PASS THE CORRECT 'embeddings' OBJECT
+    )
+    # --- END OF FIX ---
+
+    try:
+        # Now this probe will work
+        db.similarity_search_with_score("probe", k=1)
+        logging.info("Vector DB probe successful.")
+    except Exception as e:
+        logging.warning(f"Vector DB probe failed: {e}. This might indicate a dimension mismatch if you changed models.")
+        logging.warning("If you changed embedding models, delete the old CHROMA_DIR.")
+    
+    return db
+
+def get_llm_client():
+    """Builds the LLM client from config."""
+    logging.info(f"Loading LLM client: provider={config.LLM_CONFIG['provider']}, model={config.LLM_CONFIG['model_name']}")
+    
+    provider = config.LLM_CONFIG["provider"]
+    model_name = config.LLM_CONFIG["model_name"]
+    api_key = config.LLM_CONFIG.get("api_key")
+    
+    if provider == "groq":
+        if not api_key:
+            raise ValueError("GROQ_API_KEY not found in config/env.")
+        return Groq(api_key=api_key)
+    elif provider == "openai":
+        if not api_key:
+            raise ValueError("OPENAI_API_KEY not found in config/env.")
+        from openai import OpenAI
+        return OpenAI(api_key=api_key)
+    else:
+        raise ValueError(f"Unknown LLM provider: {provider}")
+
+def get_reranker():
+    """Builds the reranker from config."""
+    if not config.RERANKER_CONFIG["use_cross_encoder"]:
+        logging.info("Cross-encoder reranking is DISABLED.")
+        return None, False
+
+    if not CROSS_ENCODER_AVAILABLE:
+        logging.warning("sentence_transformers package not found. Cross-encoder reranking is DISABLED.")
+        return None, False
+        
+    try:
+        logging.info(f"Loading cross-encoder reranker: {config.RERANKER_CONFIG['model_name']}")
+        reranker = CrossEncoder(
+            config.RERANKER_CONFIG['model_name'],
+            device=config.RERANKER_CONFIG['device']
+        )
+        return reranker, True
+    except Exception as e:
+        logging.error(f"Failed to load cross-encoder: {e}. Reranking will be disabled.")
+        return None, False
+
+def get_spacy_model(model_name: str = "en_core_web_sm"):
+    """Lazy-loads the spaCy model."""
+    global _spacy_nlp
+    if _spacy_nlp:
+        return _spacy_nlp
+    if not SPACY_AVAILABLE:
+        return None
+    try:
+        _spacy_nlp = spacy.load(model_name)
+        return _spacy_nlp
+    except Exception:
+        try:
+            logging.info(f"Downloading spaCy model: {model_name}")
+            from spacy.cli import download
+            download(model_name)
+            _spacy_nlp = spacy.load(model_name)
+            return _spacy_nlp
+        except Exception:
+            logging.warning("spaCy model load failed; spaCy will be unavailable.")
+            _spacy_nlp = None
+            return None
+
+# -------------------------
+# SINGLETONS
+# -------------------------
+
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s")
+
+# 1. Embedder
+embeddings = get_embedding_model()
+EMBEDDING_DIM = len(embeddings.embed_query("test"))
+
+# 2. Vector DB
+chroma = get_vector_store(embeddings)
+
+# 3. LLM Client
+llm_client = get_llm_client()
+LLM_MODEL_NAME = config.LLM_CONFIG['model_name']
+
+# 4. Reranker
+reranker, USE_CROSS_ENCODER = get_reranker()
