@@ -4,9 +4,7 @@ import json
 import urllib.parse
 from mega_rag import answer_question_dynamic, _indexed_urls  # Import your backend and indexed URL tracker
 
-# =========================================================
-# ⚙️ CONFIG
-# =========================================================
+
 CHAT_HISTORY_KEY = "messages"
 SOURCES_KEY = "sources"
 INPUT_KEY = "user_input_key"
