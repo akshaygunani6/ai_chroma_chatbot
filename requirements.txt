@@ -21,3 +21,5 @@ spacy
 langchain-openai
 playwright
 httpx
+redis
+types-redis
