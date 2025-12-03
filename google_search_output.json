@@ -1,0 +1,540 @@
+{
+  "request_url": "https://www.googleapis.com/customsearch/v1?q=which+stocks+to+buy+in+December+2025+to+gain+more+profit+in+indian+stock+market%3F&cx=f34a819466d124f48&key=AIzaSyBQp7Gz91tXVH4n1k3TWjjXjRIk8_Mxe6w&num=10",
+  "status_code": 200,
+  "links": [
+    "https://www.cdp.net/en/data/scores",
+    "https://www.jpmorgan.com/insights/global-research/outlook/market-outlook",
+    "https://www.irs.gov/instructions/i1099b",
+    "https://www.jpmorgan.com/insights/global-research/outlook/mid-year-outlook",
+    "https://www.reddit.com/r/stocks/comments/1j52yhn/nvidias_stock_and_its_future/",
+    "https://www.conference-board.org/topics/consumer-confidence",
+    "https://www.reddit.com/r/stocks/comments/1gzux6k/whats_your_plan_for_dec_2025/",
+    "https://finance.yahoo.com/",
+    "https://investor.apple.com/stock-price/default.aspx",
+    "https://www.blackrock.com/us/individual/insights/blackrock-investment-institute/weekly-commentary"
+  ],
+  "raw_json_preview": {
+    "kind": "customsearch#search",
+    "url": {
+      "type": "application/json",
+      "template": "https://www.googleapis.com/customsearch/v1?q={searchTerms}&num={count?}&start={startIndex?}&lr={language?}&safe={safe?}&cx={cx?}&sort={sort?}&filter={filter?}&gl={gl?}&cr={cr?}&googlehost={googleHost?}&c2coff={disableCnTwTranslation?}&hq={hq?}&hl={hl?}&siteSearch={siteSearch?}&siteSearchFilter={siteSearchFilter?}&exactTerms={exactTerms?}&excludeTerms={excludeTerms?}&linkSite={linkSite?}&orTerms={orTerms?}&dateRestrict={dateRestrict?}&lowRange={lowRange?}&highRange={highRange?}&searchType={searchType}&fileType={fileType?}&rights={rights?}&imgSize={imgSize?}&imgType={imgType?}&imgColorType={imgColorType?}&imgDominantColor={imgDominantColor?}&alt=json"
+    },
+    "queries": {
+      "request": [
+        {
+          "title": "Google Custom Search - which stocks to buy in December 2025 to gain more profit in indian stock market?",
+          "totalResults": "26800000",
+          "searchTerms": "which stocks to buy in December 2025 to gain more profit in indian stock market?",
+          "count": 10,
+          "startIndex": 1,
+          "inputEncoding": "utf8",
+          "outputEncoding": "utf8",
+          "safe": "off",
+          "cx": "f34a819466d124f48"
+        }
+      ],
+      "nextPage": [
+        {
+          "title": "Google Custom Search - which stocks to buy in December 2025 to gain more profit in indian stock market?",
+          "totalResults": "26800000",
+          "searchTerms": "which stocks to buy in December 2025 to gain more profit in indian stock market?",
+          "count": 10,
+          "startIndex": 11,
+          "inputEncoding": "utf8",
+          "outputEncoding": "utf8",
+          "safe": "off",
+          "cx": "f34a819466d124f48"
+        }
+      ]
+    },
+    "context": {
+      "title": "customchatbot"
+    },
+    "searchInformation": {
+      "searchTime": 0.683699,
+      "formattedSearchTime": "0.68",
+      "totalResults": "26800000",
+      "formattedTotalResults": "26,800,000"
+    },
+    "items": [
+      {
+        "kind": "customsearch#result",
+        "title": "Scores and A Lists - CDP",
+        "htmlTitle": "Scores and A Lists - CDP",
+        "link": "https://www.cdp.net/en/data/scores",
+        "displayLink": "www.cdp.net",
+        "snippet": "... most A List companies, followed by Asia and the Americas. CDP A List companies outperformed market peers by an average of 6% in stock gains for the last ...",
+        "htmlSnippet": "... <b>most</b> A List <b>companies</b>, followed by Asia and the Americas. CDP A List <b>companies</b> outperformed <b>market</b> peers by an average of 6% in <b>stock gains</b> for the last&nbsp;...",
+        "formattedUrl": "https://www.cdp.net/en/data/scores",
+        "htmlFormattedUrl": "https://www.cdp.net/en/data/scores",
+        "pagemap": {
+          "cse_thumbnail": [
+            {
+              "src": "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTnZwH8PPwAazyujfWre5J3SWpSgCJzRYHlg0yvdZHxcI9tDtBiBXGFBRKf&s",
+              "width": "310",
+              "height": "163"
+            }
+          ],
+          "metatags": [
+            {
+              "og:image": "https://images.ctfassets.net/v7uy4j80khf8/2JK9mkYz98mZMdiNdjofkG/4050b11d0de3b4de296350ae5ea57974/CDP-logo-OG.jpg?w=1200&h=630&fm=jpg&q=80&fit=fill&f=center",
+              "og:image:alt": "Scores and A Lists",
+              "og:image:width": "1200",
+              "twitter:card": "summary_large_image",
+              "twitter:title": "Scores and A Lists",
+              "og:title": "Scores and A Lists",
+              "apple-mobile-web-app-title": "CDP",
+              "og:image:height": "630",
+              "og:description": "By scoring organizations, CDP incentivizes and guides them on a journey to leadership on environmental transparency and action.",
+              "twitter:image": "https://images.ctfassets.net/v7uy4j80khf8/2JK9mkYz98mZMdiNdjofkG/4050b11d0de3b4de296350ae5ea57974/CDP-logo-OG.jpg?w=1200&h=630&fm=jpg&q=80&fit=fill&f=center",
+              "viewport": "width=device-width, initial-scale=1",
+              "twitter:description": "By scoring organizations, CDP incentivizes and guides them on a journey to leadership on environmental transparency and action.",
+              "og:url": "https://www.cdp.net/en/data/scores"
+            }
+          ],
+          "cse_image": [
+            {
+              "src": "https://images.ctfassets.net/v7uy4j80khf8/2JK9mkYz98mZMdiNdjofkG/4050b11d0de3b4de296350ae5ea57974/CDP-logo-OG.jpg?w=1200&h=630&fm=jpg&q=80&fit=fill&f=center"
+            }
+          ]
+        }
+      },
+      {
+        "kind": "customsearch#result",
+        "title": "Market Outlook 2025 | J.P. Morgan Research",
+        "htmlTitle": "<b>Market</b> Outlook <b>2025</b> | J.P. Morgan Research",
+        "link": "https://www.jpmorgan.com/insights/global-research/outlook/market-outlook",
+        "displayLink": "www.jpmorgan.com",
+        "snippet": "Dec 19, 2024 ... “The central equity theme for next year is one of higher dispersion across stocks, styles, sectors, countries and themes. This should improve ...",
+        "htmlSnippet": "Dec 19, 2024 <b>...</b> “The central <b>equity</b> theme for next year is one of <b>higher</b> dispersion across <b>stocks</b>, styles, sectors, countries and themes. This should <b>improve</b>&nbsp;...",
+        "formattedUrl": "https://www.jpmorgan.com/insights/global-research/.../market-outlook",
+        "htmlFormattedUrl": "https://www.jpmorgan.com/insights/global-research/.../<b>market</b>-outlook",
+        "pagemap": {
+          "cse_thumbnail": [
+            {
+              "src": "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcS88XkxnutfyfP5a5RG5VPuiZVAGolaDHB3wXHljivAWMbIcRmNFdj_RiL7&s",
+              "width": "300",
+              "height": "168"
+            }
+          ],
+          "metatags": [
+            {
+              "template": "article-page",
+              "og:image": "/content/dam/jpm/cib/complex/content/research/2025-outlook/Outlook_2025LR_Image.jpg",
+              "og:type": "website",
+              "viewport": "width=device-width, initial-scale=1",
+              "og:title": "Market Outlook 2025 | J.P. Morgan Research",
+              "alg-search-date": "1734411600",
+              "msapplication-tileimage": "/etc.clientlibs/cws/clientlibs/clientlib-base/resources/jpm/images/jpm-favicon-144.png",
+              "title": "Market Outlook 2025 | J.P. Morgan Research",
+              "og:url": "https://www.jpmorgan.com/insights/global-research/outlook/market-outlook",
+              "og:description": "What does the improving macro backdrop mean for markets in 2025? Explore the outlook for equities, commodities, currencies, emerging markets and more."
+            }
+          ],
+          "cse_image": [
+            {
+              "src": "https://www.jpmorgan.com/content/dam/jpm/cib/complex/content/research/2025-outlook/Outlook_2025LR_Image.jpg"
+            }
+          ],
+          "listitem": [
+            {
+              "item": "Insights",
+              "name": "Insights",
+              "position": "1"
+            },
+            {
+              "item": "Global Research",
+              "name": "Global Research",
+              "position": "2"
+            },
+            {
+              "item": "Outlook",
+              "name": "Outlook",
+              "position": "3"
+            },
+            {
+              "name": "Market outlook 2025: Navigating cross-currents",
+              "position": "4"
+            }
+          ]
+        }
+      },
+      {
+        "kind": "customsearch#result",
+        "title": "Instructions for Form 1099-B (2025) | Internal Revenue Service",
+        "htmlTitle": "Instructions for Form 1099-B (<b>2025</b>) | Internal Revenue Service",
+        "link": "https://www.irs.gov/instructions/i1099b",
+        "displayLink": "www.irs.gov",
+        "snippet": "Jan 16, 2025 ... ... securities bought in August 2024 with short-term gain or loss). You ... Stock in most mutual funds or other regulated investment companies.",
+        "htmlSnippet": "Jan 16, 2025 <b>...</b> ... <b>securities bought</b> in August 2024 with short-term <b>gain</b> or loss). You ... <b>Stock</b> in <b>most</b> mutual funds or other regulated investment <b>companies</b>.",
+        "formattedUrl": "https://www.irs.gov/instructions/i1099b",
+        "htmlFormattedUrl": "https://www.irs.gov/instructions/i1099b",
+        "pagemap": {
+          "metatags": [
+            {
+              "og:image:alt": "IRS logo",
+              "twitter:card": "summary",
+              "twitter:title": "Instructions for Form 1099-B (2025) | Internal Revenue Service",
+              "audience": "NULL",
+              "og:image:url": "https://www.irs.gov/pub/image/logo_small.jpg",
+              "handheldfriendly": "true",
+              "irsstandard-type": "NULL",
+              "ishistorical": "NULL",
+              "channel": "NULL",
+              "og:image:type": "image/jpeg",
+              "prod_seid": "39NKB",
+              "twitter:image": "https://www.irs.gov/pub/image/logo_small.jpg",
+              "twitter:image:alt": "IRS logo",
+              "otid": "NULL",
+              "viewport": "width=device-width, initial-scale=1.0",
+              "guidance": "NULL",
+              "rights": "United States Internal Revenue Services",
+              "mobileoptimized": "width",
+              "organization": "NULL",
+              "topic": "NULL",
+              "historical-date": "NULL",
+              "uniqueid": "40191",
+              "changed": "1737076079"
+            }
+          ]
+        }
+      },
+      {
+        "kind": "customsearch#result",
+        "title": "Mid-year market outlook 2025 | J.P. Morgan Research",
+        "htmlTitle": "Mid-year <b>market</b> outlook <b>2025</b> | J.P. Morgan Research",
+        "link": "https://www.jpmorgan.com/insights/global-research/outlook/mid-year-outlook",
+        "displayLink": "www.jpmorgan.com",
+        "snippet": "... higher equity market and narrow leadership As investor are more comfortable in buying high quality growth stocks. There has been little participation also ...",
+        "htmlSnippet": "... <b>higher equity market</b> and narrow leadership As investor are <b>more</b> comfortable in <b>buying high</b> quality growth <b>stocks</b>. There has been little participation also&nbsp;...",
+        "formattedUrl": "https://www.jpmorgan.com/insights/global-research/.../mid-year-outlook",
+        "htmlFormattedUrl": "https://www.jpmorgan.com/insights/global-research/.../mid-year-outlook",
+        "pagemap": {
+          "cse_thumbnail": [
+            {
+              "src": "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcS2JO2E8-iXow6v_IGozyHJQn80XFEnoP_sTE_GO8T5-PiGKp-19927cSBE&s",
+              "width": "300",
+              "height": "168"
+            }
+          ],
+          "metatags": [
+            {
+              "template": "article-page",
+              "og:image": "/content/dam/jpm/cib/complex/content/research/mid-year-outlook-2025/MYO_Banner_Image.jpg",
+              "og:type": "website",
+              "viewport": "width=device-width, initial-scale=1",
+              "og:title": "Mid-year market outlook 2025 | J.P. Morgan Research",
+              "alg-search-date": "1751346000",
+              "msapplication-tileimage": "/etc.clientlibs/cws/clientlibs/clientlib-base/resources/jpm/images/jpm-favicon-144.png",
+              "title": "Mid-year market outlook 2025 | J.P. Morgan Research",
+              "og:url": "https://www.jpmorgan.com/insights/global-research/outlook/mid-year-outlook",
+              "og:description": "The persistent backdrop of policy uncertainty, coupled with geopolitical risks, portends increased macroeconomic volatility for the second half of the year."
+            }
+          ],
+          "cse_image": [
+            {
+              "src": "https://www.jpmorgan.com/content/dam/jpm/cib/complex/content/research/mid-year-outlook-2025/MYO_Banner_Image.jpg"
+            }
+          ],
+          "listitem": [
+            {
+              "item": "Insights",
+              "name": "Insights",
+              "position": "1"
+            },
+            {
+              "item": "Global Research",
+              "name": "Global Research",
+              "position": "2"
+            },
+            {
+              "item": "Outlook",
+              "name": "Outlook",
+              "position": "3"
+            },
+            {
+              "name": "Mid-year market outlook 2025: A broad spectrum of potential outcomes",
+              "position": "4"
+            }
+          ]
+        }
+      },
+      {
+        "kind": "customsearch#result",
+        "title": "Nvidia's stock and its future. : r/stocks",
+        "htmlTitle": "Nvidia&#39;s <b>stock</b> and its future. : r/<b>stocks</b>",
+        "link": "https://www.reddit.com/r/stocks/comments/1j52yhn/nvidias_stock_and_its_future/",
+        "displayLink": "www.reddit.com",
+        "snippet": "Mar 6, 2025 ... ... have been bought by December 2025? Not being sarcastic ... stock day trading is only option to gain money. I am more focusing on index ...",
+        "htmlSnippet": "Mar 6, 2025 <b>...</b> ... <b>have</b> been <b>bought</b> by <b>December 2025</b>? Not being sarcastic ... <b>stock</b> day <b>trading</b> is only option to <b>gain money</b>. I am <b>more</b> focusing on index&nbsp;...",
+        "formattedUrl": "https://www.reddit.com/r/stocks/comments/.../nvidias_stock_and_its_future/",
+        "htmlFormattedUrl": "https://www.reddit.com/r/<b>stocks</b>/comments/.../nvidias_<b>stock</b>_and_its_future/",
+        "pagemap": {
+          "metatags": [
+            {
+              "og:image": "https://share.redd.it/preview/post/1j52yhn",
+              "theme-color": "#000000",
+              "og:image:width": "1200",
+              "og:type": "website",
+              "og:image:alt": "An image containing a preview of the post",
+              "twitter:card": "summary_large_image",
+              "twitter:title": "r/stocks on Reddit: Nvidia’s stock and its future.",
+              "og:site_name": "Reddit",
+              "og:title": "r/stocks on Reddit: Nvidia’s stock and its future.",
+              "og:image:height": "630",
+              "msapplication-navbutton-color": "#000000",
+              "og:description": "Posted by u/rahli-dati - 14 votes and 198 comments",
+              "twitter:image": "https://share.redd.it/preview/post/1j52yhn",
+              "apple-mobile-web-app-status-bar-style": "black",
+              "twitter:site": "@reddit",
+              "viewport": "width=device-width, initial-scale=1, viewport-fit=cover",
+              "apple-mobile-web-app-capable": "yes",
+              "og:ttl": "600",
+              "og:url": "https://www.reddit.com/r/stocks/comments/1j52yhn/nvidias_stock_and_its_future/?seeker-session=true"
+            }
+          ]
+        }
+      },
+      {
+        "kind": "customsearch#result",
+        "title": "US Consumer Confidence",
+        "htmlTitle": "US Consumer Confidence",
+        "link": "https://www.conference-board.org/topics/consumer-confidence",
+        "displayLink": "www.conference-board.org",
+        "snippet": "A monthly survey of US consumer attitudes, spending plans, and expectations for inflation, stock prices, and interest rates.",
+        "htmlSnippet": "A monthly survey of US consumer attitudes, spending plans, and expectations for inflation, <b>stock</b> prices, and interest rates.",
+        "formattedUrl": "https://www.conference-board.org/topics/consumer-confidence",
+        "htmlFormattedUrl": "https://www.conference-board.org/topics/consumer-confidence",
+        "pagemap": {
+          "cse_thumbnail": [
+            {
+              "src": "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSyxK1v6E5JeZcWxk5KFEMnPWBwDpA7EBlvPOlakgPjpyS626VdIsft3q0&s",
+              "width": "311",
+              "height": "162"
+            }
+          ],
+          "product": [
+            {
+              "about": "US CONSUMER CONFIDENCE",
+              "publisher": "The Conference Board",
+              "category": "Economic Data"
+            }
+          ],
+          "imageobject": [
+            {
+              "image": "//www.conference-board.org/images/keyword/mobile/#qTagInfo.mobileKeywordGraphic#",
+              "representativeofpage": "True",
+              "name": "US Consumer Confidence"
+            }
+          ],
+          "report": [
+            {
+              "datemodified": "2025-07-01",
+              "url": "https://www.conference-board.org/topics/consumer-confidence",
+              "datepublished": "2025-07-01",
+              "producttype": "Keyword Primary"
+            }
+          ],
+          "metatags": [
+            {
+              "web-speech-cognitive-services": "version=7.1.3",
+              "apple-itunes-app": "app-id=6443603184",
+              "og:image": "https://imagedelivery.net/pukq0g0_VsMKYEo9VgplUA/af8825b2-f770-4bf9-7a48-ad3bccc9e400/Social1200x627",
+              "twitter:card": "summary_large_image",
+              "og:site_name": "The Conference Board",
+              "twitter:url": "https://www.conference-board.org/topics/consumer-confidence",
+              "botframework-directlinespeech": "version=4.17.0; build_tool=tsup; format=esmodules",
+              "msapplication-tileimage": "/assets/plugins/smartbanner/tcb_brand_logo.png",
+              "title": "US Consumer Confidence",
+              "og:description": "A monthly survey of US consumer attitudes, spending plans, and expectations for inflation, stock prices, and interest rates",
+              "twitter:image": "https://imagedelivery.net/pukq0g0_VsMKYEo9VgplUA/af8825b2-f770-4bf9-7a48-ad3bccc9e400/Social1200x627",
+              "botframework-directlinespeech:version": "4.17.0",
+              "twitter:site": "@ConferenceBoard",
+              "og:type": "website",
+              "twitter:title": "US Consumer Confidence",
+              "botframework-webchat:api": "version=4.17.0; build-tool=tsup; module-format=esmodules",
+              "botframework-webchat:bundle:variant": "full",
+              "botframework-webchat:core": "version=4.17.0; build-tool=tsup; module-format=esmodules",
+              "og:title": "US Consumer Confidence",
+              "botframework-webchat:component": "version=4.17.0; build-tool=tsup; module-format=esmodules",
+              "google": "notranslate",
+              "botframework-webchat:core:version": "4.17.0",
+              "botframework-webchat:bundle:version": "4.17.0",
+              "botframework-webchat:ui:version": "4.17.0",
+              "botframework-webchat:bundle": "version=4.17.0; variant=full; build-tool=tsup; module-format=esmodules",
+              "viewport": "width=device-width, initial-scale=1.0",
+              "apple-mobile-web-app-capable": "yes",
+              "twitter:description": "A monthly survey of US consumer attitudes, spending plans, and expectations for inflation, stock prices, and interest rates",
+              "mobile-web-app-capable": "yes",
+              "og:locale": "en_US",
+              "react-scroll-to-bottom:version": "4.2.0",
+              "react-film": "version=3.1.1-main.df870ea",
+              "og:url": "https://www.conference-board.org/topics/consumer-confidence",
+              "google-play-app": "app-id=com.conferenceboard.app",
+              "apple-touch-icon": "/Images/Core/favicons/apple-touch-icon-57x57.png"
+            }
+          ],
+          "cse_image": [
+            {
+              "src": "https://imagedelivery.net/pukq0g0_VsMKYEo9VgplUA/af8825b2-f770-4bf9-7a48-ad3bccc9e400/Social1200x627"
+            }
+          ]
+        }
+      },
+      {
+        "kind": "customsearch#result",
+        "title": "What's your plan for Dec / 2025? : r/stocks",
+        "htmlTitle": "What&#39;s your plan for <b>Dec</b> / <b>2025</b>? : r/<b>stocks</b>",
+        "link": "https://www.reddit.com/r/stocks/comments/1gzux6k/whats_your_plan_for_dec_2025/",
+        "displayLink": "www.reddit.com",
+        "snippet": "Nov 25, 2024 ... I think- It's better to cash out thn see market crash ! Than I have cash to buy stock of my choice! Pfuddster. Cake icon • 1y ago. Take more ...",
+        "htmlSnippet": "Nov 25, 2024 <b>...</b> I think- It&#39;s better to cash out thn see <b>market</b> crash ! Than I <b>have</b> cash to <b>buy stock</b> of my choice! Pfuddster. Cake icon • 1y ago. Take <b>more</b>&nbsp;...",
+        "formattedUrl": "https://www.reddit.com/r/stocks/.../whats_your_plan_for_dec_2025/",
+        "htmlFormattedUrl": "https://www.reddit.com/r/<b>stocks</b>/.../whats_your_plan_for_dec_<b>2025</b>/",
+        "pagemap": {
+          "metatags": [
+            {
+              "og:image": "https://share.redd.it/preview/post/1gzux6k",
+              "theme-color": "#000000",
+              "og:image:width": "1200",
+              "og:type": "website",
+              "og:image:alt": "An image containing a preview of the post",
+              "twitter:card": "summary_large_image",
+              "twitter:title": "r/stocks on Reddit: What’s your plan for Dec / 2025?",
+              "og:site_name": "Reddit",
+              "og:title": "r/stocks on Reddit: What’s your plan for Dec / 2025?",
+              "og:image:height": "630",
+              "msapplication-navbutton-color": "#000000",
+              "og:description": "Posted by u/Sad-Side-8704 - 131 votes and 198 comments",
+              "twitter:image": "https://share.redd.it/preview/post/1gzux6k",
+              "apple-mobile-web-app-status-bar-style": "black",
+              "twitter:site": "@reddit",
+              "viewport": "width=device-width, initial-scale=1, viewport-fit=cover",
+              "apple-mobile-web-app-capable": "yes",
+              "og:ttl": "600",
+              "og:url": "https://www.reddit.com/r/stocks/comments/1gzux6k/whats_your_plan_for_dec_2025/?seeker-session=true"
+            }
+          ]
+        }
+      },
+      {
+        "kind": "customsearch#result",
+        "title": "Yahoo Finance - Stock Market Live, Quotes, Business & Finance News",
+        "htmlTitle": "Yahoo Finance - <b>Stock Market</b> Live, Quotes, Business &amp; Finance News",
+        "link": "https://finance.yahoo.com/",
+        "displayLink": "finance.yahoo.com",
+        "snippet": "At Yahoo Finance, you get free stock quotes, up-to-date news, portfolio management resources, international market data, social interaction and mortgage ...",
+        "htmlSnippet": "At Yahoo Finance, you <b>get</b> free <b>stock</b> quotes, up-to-date news, portfolio management resources, international <b>market</b> data, social interaction and mortgage&nbsp;...",
+        "formattedUrl": "https://finance.yahoo.com/",
+        "htmlFormattedUrl": "https://finance.yahoo.com/",
+        "pagemap": {
+          "cse_thumbnail": [
+            {
+              "src": "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQb-fTaPTJK9CEvqOUnoLSkDkQiuTdGGg6Ji9UK-wk07KPqyMYY6j6JMWM&s",
+              "width": "300",
+              "height": "168"
+            }
+          ],
+          "metatags": [
+            {
+              "apple-itunes-app": "app-id=328412701, affiliate-data=ct=us.fin.mbl.smart-banner&pt=9029, app-argument=https://yfinance.onelink.me/3068494570?pid=SmartBanner&c=US_Acquisition_YMktg_337__&af_sub1=Acquisition&af_sub2=US_YMktg&af_sub3=&af_sub4=100000591&af_sub5=YahooFinanceApp__SmartBanner_",
+              "theme-color": "#037B66",
+              "twitter:title": "Yahoo Finance - Stock Market Live, Quotes, Business & Finance News",
+              "og:site_name": "Yahoo Finance",
+              "al:ios:app_name": "Yahoo Finance",
+              "ogimg": "https://s.yimg.com/cv/apiv2/cv/apiv2/social/images/yahoo-finance-default-logo.png",
+              "og:title": "Yahoo Finance - Stock Market Live, Quotes, Business & Finance News",
+              "conf:cjs:consent-event-listener": "true",
+              "al:android:package": "com.yahoo.mobile.client.android.finance",
+              "title": "Yahoo Finance - Stock Market Live, Quotes, Business & Finance News",
+              "fb:pages": "458584288257241",
+              "og:description": "At Yahoo Finance, you get free stock quotes, up-to-date news, portfolio management resources, international market data, social interaction and mortgage rates that help you manage your financial life.",
+              "twitter:dnt": "on",
+              "twitter:image": "https://s.yimg.com/cv/apiv2/cv/apiv2/social/images/yahoo-finance-default-logo.png",
+              "al:ios:app_store_id": "328412701",
+              "twitter:image:src": "https://s.yimg.com/cv/apiv2/cv/apiv2/social/images/yahoo-finance-default-logo.png",
+              "al:android:url": "intent://#Intent;scheme=yfinance;action=android.intent.action.VIEW;package=com.yahoo.mobile.client.android.finance;S.browser_fallback_url=https%3A%2F%2Fplay.google.com%2Fstore%2Fapps%2Fdetails%3Fid%3Dcom.yahoo.mobile.client.android.finance;end",
+              "fb:app_id": "458584288257241",
+              "oath:guce:consent-host": "guce.yahoo.com",
+              "twitter:site": "@YahooFinance",
+              "viewport": "width=device-width, initial-scale=1",
+              "twitter:description": "At Yahoo Finance, you get free stock quotes, up-to-date news, portfolio management resources, international market data, social interaction and mortgage rates that help you manage your financial life.",
+              "og:url": "https://finance.yahoo.com/",
+              "al:android:app_name": "Yahoo Finance"
+            }
+          ],
+          "cse_image": [
+            {
+              "src": "https://s.yimg.com/uu/api/res/1.2/L6nt.SqltPgZRJ014sWt9g--~B/Zmk9c3RyaW07aD0zMjY7dz01ODA7YXBwaWQ9eXRhY2h5b24-/https://s.yimg.com/os/creatr-uploaded-images/2025-11/7c4639f0-ca10-11f0-bf7f-3be5dad26394.cf.webp"
+            }
+          ]
+        }
+      },
+      {
+        "kind": "customsearch#result",
+        "title": "Stock Price - Apple",
+        "htmlTitle": "<b>Stock</b> Price - Apple",
+        "link": "https://investor.apple.com/stock-price/default.aspx",
+        "displayLink": "investor.apple.com",
+        "snippet": "The stock information provided is for informational purposes only and is not intended for trading purposes. The stock information and charts are provided by ...",
+        "htmlSnippet": "The <b>stock</b> information provided is for informational purposes only and is not intended for <b>trading</b> purposes. The <b>stock</b> information and charts are provided by&nbsp;...",
+        "formattedUrl": "https://investor.apple.com/stock-price/default.aspx",
+        "htmlFormattedUrl": "https://investor.apple.com/<b>stock</b>-price/default.aspx",
+        "pagemap": {
+          "metatags": [
+            {
+              "viewport": "width=device-width, initial-scale=1"
+            }
+          ]
+        }
+      },
+      {
+        "kind": "customsearch#result",
+        "title": "Weekly market commentary | BlackRock Investment Institute",
+        "htmlTitle": "Weekly <b>market</b> commentary | BlackRock Investment Institute",
+        "link": "https://www.blackrock.com/us/individual/insights/blackrock-investment-institute/weekly-commentary",
+        "displayLink": "www.blackrock.com",
+        "snippet": "5 days ago ... European equities have long lagged U.S. stocks since the global financial crisis, with structural challenges including an aging population ...",
+        "htmlSnippet": "5 days ago <b>...</b> European equities <b>have</b> long lagged U.S. <b>stocks</b> since the global <b>financial</b> crisis, with structural challenges including an aging population&nbsp;...",
+        "formattedUrl": "https://www.blackrock.com/us/individual/insights/.../weekly-commentary",
+        "htmlFormattedUrl": "https://www.blackrock.com/us/individual/insights/.../weekly-commentary",
+        "pagemap": {
+          "cse_thumbnail": [
+            {
+              "src": "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQuZiZnJ872K-NSoH1hclOpaDr4l-iJKQvCQPYcfPZ_-luipp7fyAfHdyn4&s",
+              "width": "299",
+              "height": "169"
+            }
+          ],
+          "metatags": [
+            {
+              "articletitle": "Keys to an EU investment renaissance",
+              "og:image": "/blk-one01-c-assets/include/common/images/blackrock_logo.png",
+              "pagecategory": "insight",
+              "og:type": "website",
+              "og:site_name": "BlackRock",
+              "featureimagealttext": "Herd of seep in ground",
+              "author": "blackrock-investment-institute",
+              "og:title": "Weekly market commentary | BlackRock Investment Institute",
+              "featuredimagepath": "/images/media-bin/web/global/dynamic-article-new-grid/BLK_sit_comm_shep_sm.jpg",
+              "publicationdate": "Nov 24, 2025",
+              "materialtype": "article",
+              "pagetopic": "blackrock-investment-institute-bii",
+              "viewport": "width=device-width, initial-scale=1",
+              "og:locale": "en_US",
+              "cmspageid": "1464253350542",
+              "og:url": "https://www.blackrock.com/us/individual/insights/blackrock-investment-institute/weekly-commentary",
+              "format-detection": "telephone=no",
+              "pagesummary": "We like select sectors in Europe, but would need to see structural reform to justify a broad overweight to European stocks. Learn which sectors - and why."
+            }
+          ],
+          "cse_image": [
+            {
+              "src": "https://d2adqanfijfsj5.cloudfront.net/thumbs/markettake_ep217.560x316.jpg"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

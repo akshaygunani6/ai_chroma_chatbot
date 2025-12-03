@@ -1,1126 +1,3 @@
-# # rag_core.py (refactor: safer, same public API)
-# """
-# Refactored version of rag_core.py with defensive guards.
-# - Preserves all public functions and signatures.
-# - Adds robust exception handling around thread execution, LLM streaming, and JSON parsing.
-# - Limits ThreadPoolExecutor workers and guards Playwright fetch results.
-# - Keeps progressive deepening router and all logic unchanged.
-# """
-
-# import logging
-# import re
-# import concurrent.futures
-# import json
-# from typing import List, Tuple, Optional, Generator
-# from urllib.parse import urlparse
-# from datetime import datetime
-# import threading
-# import httpx
-# from bs4 import BeautifulSoup
-# import hashlib
-# import numpy as np
-# from langchain_core.documents import Document
-# from langchain_text_splitters import RecursiveCharacterTextSplitter
-# import asyncio
-# from playwright.async_api import async_playwright
-# from cache_redis import cache_get_answer, cache_set_answer
-
-# # Import shared services from factory
-# from factory import (
-#     chroma, embeddings, reranker, llm_client, 
-#     USE_CROSS_ENCODER, LLM_MODEL_NAME
-# )
-# # Import shared helpers from utils
-# from utils import (
-#     embed_query_text, embed_texts, cosine_sim, _lexical_score,
-#     detect_intent_dynamic, _LAST_QUERY_EMB, _LAST_QUERY_TEXT,
-#     google_search_sync, HEADERS, fetch_page_robust_sync
-# )
-
-#     # , _update_last_query_state, topic_changed
-# # Import settings from config
-# import config
-
-# # Local lock for thread-safe logging or shared state usage
-# _state_lock = threading.Lock()
-
-# # -------------------------
-# # Helper: safe JSON extraction (re-used)
-# # -------------------------
-
-# async def fetch_one_page_fast(url: str) -> tuple[str, str]:
-#     """Optimized Playwright fetch: lightweight, skips heavy assets."""
-#     from utils import HEADERS, clean_html
-#     try:
-#         async with async_playwright() as p:
-#             browser = await p.chromium.launch(
-#                 headless=True,
-#                 args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
-#             )
-#             context = await browser.new_context(user_agent=HEADERS["User-Agent"])
-#             page = await context.new_page()
-
-#             # ⚡ Block non-essential resources
-#             async def handle_route(route):
-#                 if route.request.resource_type in (
-#                     "image", "media", "font", "stylesheet", "manifest"
-#                 ):
-#                     await route.abort()
-#                 else:
-#                     await route.continue_()
-#             await page.route("**/*", handle_route)
-
-#             # 🚀 Fast load mode
-#             await page.goto(url, timeout=15000, wait_until="domcontentloaded")
-
-#             # Extract text efficiently
-#             text = await page.evaluate(
-#                 "() => document.querySelector('main, article, body')?.innerText || ''"
-#             )
-
-#             await context.close()
-#             await browser.close()
-
-#             if len(text.strip()) < 100:
-#                 return url, ""
-#             return url, clean_html(text)
-#     except Exception as e:
-#         logging.warning(f"⚠️ Async deep fetch failed for {url}: {e}")
-#         return url, ""
-
-# def _safe_json_from_text(text: str) -> Optional[dict]:
-#     if not text:
-#         return None
-#     # attempt to find first {...} block
-#     m = re.search(r"\{[\s\S]*\}", text)
-#     if not m:
-#         # fallback: try to parse the whole string
-#         try:
-#             return json.loads(text)
-#         except Exception:
-#             return None
-#     candidate = m.group(0)
-#     # progressively trim trailing characters after last '}' if needed
-#     for _ in range(3):
-#         try:
-#             return json.loads(candidate)
-#         except Exception:
-#             idx = candidate.rfind('}')
-#             if idx <= 0:
-#                 break
-#             candidate = candidate[:idx+1]
-#     # last resort: return None
-#     return None
-
-
-# # -------------------------
-# # "SMART" SYNTHESIZER
-# # -------------------------
-# def synthesize_smart_fact_answer(
-#     query: str, 
-#     attribute: str, 
-#     extraction_result: dict,
-#     is_local: bool = False
-# ) -> Generator[str, None, None]:
-#     # (Original behavior preserved)
-#     if not llm_client:
-#         logging.error("No LLM client available for smart synthesis.")
-#         yield "An error occurred during synthesis."
-#         return
-#     value = extraction_result.get('value', 'N/A')
-#     evidence = extraction_result.get('evidence', 'N/A')
-#     source_url = extraction_result.get('source_url', 'unknown')
-#     today_date = datetime.now().strftime("%B %d, %Y")
-    
-#     if is_local:
-#         citation_instruction = "4.  **Be Precise:** Do not add any information not supported by the evidence."
-#         example_1_answer = "  - Your Answer: Vivek Dhawan is currently 63 years old, and will turn 64 later this year."
-#         example_2_answer = "  - Your Answer: Vivek Dhawan is 64 years old, as he was born on January 15, 1961."
-#         example_3_answer = "  - Your Answer: The capital of Finland is Helsinki."
-#     else:
-#         citation_instruction = (
-#             "4.  **Cite Your Source:** After your answer, provide the source URL in brackets, like this: [https://...].\n"
-#             "5.  **Be Precise:** Do not add any information not supported by the evidence."
-#         )
-#         example_1_answer = "  - Your Answer: Vivek Dhawan is currently 63 years old, and will turn 64 later this year. [https://...]"
-#         example_2_answer = "  - Your Answer: Vivek Dhawan is 64 years old, as he was born on January 15, 1961. [https://...]"
-#         example_3_answer = "  - Your Answer: The capital of Finland is Helsinki. [https://...]"
-
-#     system_prompt = (
-#         "You are a helpful reasoning engine. ... "
-#         f"{example_3_answer}\n"
-#         "--- END EXAMPLES ---\n\n"
-#         "Your final, helpful answer:"
-#     )
-
-#     try:
-#         stream = llm_client.chat.completions.create(
-#             model=LLM_MODEL_NAME,
-#             messages=[{"role": "system", "content": system_prompt}],
-#             temperature=0.0,
-#             max_tokens=600,
-#             stream=True
-#         )
-#         full_response = ""
-#         # The stream may yield dict-like objects; be defensive
-#         for chunk in stream:
-#             try:
-#                 # some SDKs use chunk.choices[0].delta.content
-#                 content = None
-#                 if hasattr(chunk, 'choices'):
-#                     if len(chunk.choices) > 0:
-#                         delta = getattr(chunk.choices[0], 'delta', None)
-#                         if delta:
-#                             content = getattr(delta, 'content', None)
-#                         else:
-#                             # older sdk: .choices[0].text
-#                             content = getattr(chunk.choices[0], 'text', None)
-#                 elif isinstance(chunk, dict):
-#                     # fallback if the stream yields dicts
-#                     content = chunk.get('choices', [{}])[0].get('delta', {}).get('content') or chunk.get('choices', [{}])[0].get('text')
-#                 if content:
-#                     full_response += content
-#                     yield content
-#             except Exception:
-#                 logging.debug("Non-fatal stream chunk parse error in smart fact synthesis.")
-#                 continue
-
-#         if not is_local and source_url and isinstance(source_url, str) and source_url.startswith("http"):
-#             yield f"\n\n**Sources:**\n- {source_url}"
-            
-#     except Exception as e:
-#         logging.warning(f"Smart Fact Synthesis LLM failed: {e}")
-#         yield f"I found this fact: {value}"
-#         if not is_local and source_url and isinstance(source_url, str) and source_url.startswith("http"):
-#             yield f" [{source_url}]"
-
-
-# # -------------------------
-# # RETRIEVAL + RERANKING
-# # -------------------------
-# def mmr_select(query: str, q_emb: np.ndarray, candidates: List[Document], k: int = config.MAX_CONTEXT_CHUNKS, lambda_mult: float = 0.5) -> List[Document]:
-#     # (Preserved behavior; defensive guards added)
-#     if not candidates: return []
-#     texts = [d.page_content for d in candidates]
-#     text_embs = embed_texts(texts)
-#     if text_embs.size == 0: return []
-#     sims = cosine_sim(q_emb, text_embs)[0]
-#     selected_docs: List[Document] = []
-#     selected_embs: List[np.ndarray] = []
-#     remaining = set(range(len(candidates)))
-#     if not remaining: return []
-#     first_idx = int(np.argmax(sims))
-#     selected_docs.append(candidates[first_idx])
-#     selected_embs.append(text_embs[first_idx])
-#     remaining.remove(first_idx)
-#     while len(selected_docs) < min(k, len(candidates)) and remaining:
-#         mmr_scores = []
-#         sel_embs_stack = np.array(selected_embs) 
-#         for i in list(remaining):
-#             relevance = sims[i]
-#             if sel_embs_stack.size > 0:
-#                 try:
-#                     diversity_sims = cosine_sim(text_embs[i].reshape(1, -1), sel_embs_stack)
-#                     diversity = float(np.max(diversity_sims))
-#                 except Exception:
-#                     diversity = 0.0
-#             else:
-#                 diversity = 0.0
-#             mmr_score = (1 - lambda_mult) * relevance - lambda_mult * diversity
-#             mmr_scores.append((mmr_score, i))
-#         mmr_scores.sort(reverse=True, key=lambda x: x[0])
-#         sel_i = mmr_scores[0][1]
-#         selected_docs.append(candidates[sel_i])
-#         selected_embs.append(text_embs[sel_i])
-#         remaining.remove(sel_i)
-#     return selected_docs
-
-
-# def combined_rerank(query: str, q_emb: np.ndarray, docs: List[Document], alpha: float = 0.7, use_cross_encoder: bool = True) -> List[Document]:
-#     # (Preserved behavior; safe fallbacks)
-#     if not docs: return []
-#     texts = [d.page_content or "" for d in docs]
-#     lex_scores = _lexical_score(query, texts)
-#     sem_scores = None
-#     if use_cross_encoder and reranker:
-#         try:
-#             pairs = [(query, t) for t in texts]
-#             sem = reranker.predict(pairs)
-#             sem_scores = np.array(sem, dtype=float)
-#         except Exception as e:
-#             logging.warning(f"Cross-encoder predict failed: {e}")
-#             sem_scores = None
-#     if sem_scores is None:
-#         try:
-#             doc_embs = embed_texts(texts)
-#             sem_scores = cosine_sim(q_emb, doc_embs)[0] if doc_embs.size > 0 else np.zeros(len(texts), dtype=float)
-#         except Exception as e:
-#             logging.warning(f"Semantic embedding scoring failed: {e}")
-#             sem_scores = np.zeros(len(texts), dtype=float)
-#     def _normalize(arr: np.ndarray) -> np.ndarray:
-#         arr = np.array(arr, dtype=float)
-#         if arr.size == 0: return arr
-#         mn, mx = float(np.min(arr)), float(np.max(arr))
-#         if mx - mn < 1e-9: return np.zeros_like(arr)
-#         return (arr - mn) / (mx - mn + 1e-12)
-#     sem_norm = _normalize(sem_scores)
-#     lex_norm = _normalize(lex_scores)
-#     final_scores = alpha * sem_norm + (1.0 - alpha) * lex_norm
-#     idx_sorted = np.argsort(final_scores)[::-1]
-#     return [docs[i] for i in idx_sorted]
-
-
-# # -------------------------
-# # QA HELPERS (UPGRADED TO STREAM)
-# # -------------------------
-# def context_contains_attribute(attr: str, query: str, context_chunks: List[Document]) -> bool:
-#     # (Preserved)
-#     if not context_chunks: return False
-#     attr_low = (attr or "").lower()
-#     for c in context_chunks:
-#         txt = (c.page_content or "").lower()
-#         if not txt: continue
-#         if attr_low and attr_low in txt:
-#             if any(tok in attr_low for tok in ("age", "born", "birth", "birthday", "dob", "year")):
-#                 if config.NUMBER_REGEX.search(txt): return True
-#             else: return True
-#         if "age" in attr_low or attr_low in ("age", "birth", "born", "birthday", "dob"):
-#             if config.NUMBER_REGEX.search(txt): return True
-#     return False
-
-
-# def synthesize_answer_with_llm(query: str, context: List[Document], is_local: bool = False) -> Generator[str, None, None]: 
-#     # (Preserved; defensive streaming)
-#     if not context: 
-#         yield "The provided context does not contain this information."
-#         return
-#     if not llm_client:
-#         logging.error("No LLM client available for synthesis.")
-#         yield "An error occurred during synthesis."
-#         return
-#     valid_sources = [
-#         c.metadata.get("source") for c in context 
-#         if c.metadata.get("source") and c.metadata.get("source").startswith("http")
-#     ]
-#     valid_sources = list(set(valid_sources)) 
-#     if not is_local and len(valid_sources) > 0:
-#         citation_instruction = "3. You MUST cite your sources. After a fact or paragraph, place the source URL in brackets, like this: [https://...]."
-#     else:
-#         citation_instruction = "3. Do NOT include any source citations."
-#     ctx_lines = []
-#     for c in context:
-#         src = c.metadata.get("source") if c.metadata else "unknown"
-#         txt = (c.page_content or "")[:1200].strip().replace("\n", " ")
-#         ctx_lines.append(f"[Source: {src}]\n{txt}")
-#     context_block = "\n\n".join(ctx_lines)[:config.MAX_TOKENS_CONTEXT * 4]
-#     system = (
-#         "You are a succinct, factual assistant ... "
-#         f"{citation_instruction}"
-#     )
-#     user_msg = f"Context:\n{context_block}\n\nQuestion: {query}\nAnswer:"
-#     try:
-#         stream = llm_client.chat.completions.create(
-#             model=LLM_MODEL_NAME,
-#             messages=[{"role": "system", "content": system}, {"role": "user", "content": user_msg}],
-#             temperature=0.05,
-#             max_tokens=600,
-#             stream=True
-#         )
-#         full_response = ""
-#         for chunk in stream:
-#             try:
-#                 content = None
-#                 if hasattr(chunk, 'choices'):
-#                     if len(chunk.choices) > 0:
-#                         delta = getattr(chunk.choices[0], 'delta', None)
-#                         if delta:
-#                             content = getattr(delta, 'content', None)
-#                         else:
-#                             content = getattr(chunk.choices[0], 'text', None)
-#                 elif isinstance(chunk, dict):
-#                     content = chunk.get('choices', [{}])[0].get('delta', {}).get('content') or chunk.get('choices', [{}])[0].get('text')
-#                 if content:
-#                     full_response += content
-#                     yield content
-#             except Exception:
-#                 logging.debug("Non-fatal stream chunk parse error in factual synthesis.")
-#                 continue
-#         if not is_local and valid_sources:
-#             source_list = "\n".join([f"- {s}" for s in valid_sources])
-#             yield f"\n\n**Sources:**\n{source_list}"
-#     except Exception as e:
-#         logging.warning(f"Factual Synthesis LLM failed: {e}")
-#         yield "An error occurred while generating the answer."
-
-
-# def synthesize_creative_answer_with_llm(query: str, context: List[Document], is_local: bool = False) -> Generator[str, None, None]: 
-#     # (Preserved; defensive streaming)
-#     if not context: 
-#         yield "The provided context does not have the specific details to answer this question well."
-#         return
-#     if not llm_client:
-#         logging.error("No LLM client available for creative synthesis.")
-#         yield "An error occurred during synthesis."
-#         return
-#     valid_sources = [
-#         c.metadata.get("source") for c in context 
-#         if c.metadata.get("source") and c.metadata.get("source").startswith("http")
-#     ]
-#     valid_sources = list(set(valid_sources)) 
-#     if not is_local and len(valid_sources) > 0:
-#         citation_instruction = "5. You MUST cite your sources. After a fact or paragraph, place the source URL in brackets, like this: [https://...]."
-#     else:
-#         citation_instruction = "5. Do NOT include any source citations."
-#     ctx_lines = []
-#     for c in context:
-#         src = c.metadata.get("source", "unknown")
-#         txt = (c.page_content or "").strip().replace("\n", " ")
-#         ctx_lines.append(f"[Source: {src}]\n{txt}") 
-#     context_block = "\n\n".join(ctx_lines)[:(config.MAX_TOKENS_CONTEXT * 2)]
-#     system = (
-#         "You are a helpful, enthusiastic, and knowledgeable expert assistant. ... "
-#         f"{citation_instruction}"
-#     )
-#     user_msg = f"Context:\n{context_block}\n\nQuestion: {query}\n\nHelpful Answer:"
-#     try:
-#         stream = llm_client.chat.completions.create(
-#             model=LLM_MODEL_NAME,
-#             messages=[{"role": "system", "content": system}, {"role": "user", "content": user_msg}],
-#             temperature=0.2,
-#             max_tokens=1200,
-#             stream=True
-#         )
-#         full_response = ""
-#         for chunk in stream:
-#             try:
-#                 content = None
-#                 if hasattr(chunk, 'choices'):
-#                     if len(chunk.choices) > 0:
-#                         delta = getattr(chunk.choices[0], 'delta', None)
-#                         if delta:
-#                             content = getattr(delta, 'content', None)
-#                         else:
-#                             content = getattr(chunk.choices[0], 'text', None)
-#                 elif isinstance(chunk, dict):
-#                     content = chunk.get('choices', [{}])[0].get('delta', {}).get('content') or chunk.get('choices', [{}])[0].get('text')
-#                 if content:
-#                     full_response += content
-#                     yield content
-#             except Exception:
-#                 logging.debug("Non-fatal stream chunk parse error in creative synthesis.")
-#                 continue
-#         if not is_local and valid_sources:
-#             source_list = "\n".join([f"- {s}" for s in valid_sources])
-#             yield f"\n\n**Sources:**\n{source_list}"
-#     except Exception as e:
-#         logging.warning(f"Creative Synthesis LLM failed: {e}")
-#         yield "An error occurred while generating the answer."
-
-
-# def nicely_aggregate_extractive(query: str, context: List[Document]) -> Generator[str, None, None]:
-#     # (Preserved)
-#     if not context: 
-#         yield "The provided context does not contain this information."
-#         return
-#     valid_sources = [
-#         c.metadata.get("source") for c in context 
-#         if c.metadata.get("source") and c.metadata.get("source").startswith("http")
-#     ]
-#     valid_sources = list(set(valid_sources))
-#     pieces = []
-#     for c in context[:6]:
-#         txt = (c.page_content or "").strip()
-#         src = c.metadata.get("source") if c.metadata else "unknown"
-#         sents = re.split(r'(?<=[.!?])\s+', txt)
-#         excerpt = " ".join(s for s in sents if len(s.split()) > 6)[:400]
-#         if not excerpt: excerpt = txt[:300]
-#         excerpt = excerpt.replace("\n", " ").strip()
-#         pieces.append((excerpt, src))
-#     seen, out_lines = set(), []
-#     for excerpt, src in pieces:
-#         key = excerpt[:80]
-#         if key in seen: continue
-#         seen.add(key)
-#         if isinstance(src, str) and src.startswith("http"):
-#             out_lines.append(f"{excerpt.rsplit(' ', 1)[0]}... [{src}]" if len(excerpt) > 200 else f"{excerpt} [{src}]")
-#         else:
-#             out_lines.append(f"{excerpt.rsplit(' ', 1)[0]}..." if len(excerpt) > 200 else f"{excerpt}")
-#     summary_lines = ["Based on the available context:", "", "Key points:"]
-#     summary_lines.extend(f"- {ln}" for ln in out_lines[:4])
-#     yield "\n".join(summary_lines)
-#     if valid_sources:
-#         source_list = "\n".join([f"- {s}" for s in valid_sources])
-#         yield f"\n\n**Sources:**\n{source_list}"
-
-
-# # -------------------------
-# # TOPIC CHANGE HELPERS
-# # -------------------------
-
-# def is_local_match_strong(scores: List[float]) -> float:
-#     # (Preserved)
-#     if not scores: 
-#         return 0.0
-#     return scores[0] 
-
-
-# def topic_changed(q_emb: np.ndarray) -> Tuple[bool, float]:
-#     # (Use imported topic_changed from utils if present, otherwise safe fallback)
-#     try:
-#         return topic_changed(q_emb)
-#     except Exception:
-#         try:
-#             if _LAST_QUERY_EMB is None: return True, 0.0
-#             sim = float(cosine_sim(q_emb, _LAST_QUERY_EMB)[0, 0])
-#             logging.debug(f"Topic similarity to last query: {sim:.3f}")
-#             return sim < config.TOP_SIM_TOPIC_THRESHOLD, sim
-#         except Exception:
-#             return True, 0.0
-
-
-# def _update_last_query_state_local(query: str, q_emb: np.ndarray):
-#     # wrap the imported function in a try/except
-#     try:
-#         _update_last_query_state(query, q_emb)
-#     except Exception:
-#         # best-effort: set module-level safely
-#         with _state_lock:
-#             try:
-#                 globals()['_LAST_QUERY_TEXT'] = query
-#                 globals()['_LAST_QUERY_EMB'] = q_emb
-#             except Exception:
-#                 pass
-
-
-# # -------------------------
-# # DYNAMIC INDEXING QUEUE
-# # -------------------------
-# def add_query_to_indexing_queue(query: str):
-#     # (Preserved)
-#     queue_file = config.INDEXING_QUEUE_FILE
-#     try:
-#         with open(queue_file, "a") as f:
-#             f.write(f"{query}\n")
-#         logging.info(f"Added query to indexing queue: {query}")
-#     except Exception as e:
-#         logging.error(f"Failed to write to indexing queue: {e}")
-
-
-# # -----------------------------------------------
-# # LIVE FALLBACK FUNCTIONS (TWO-TIERED)
-# # -----------------------------------------------
-
-# def _llm_extractor_pass(
-#     query: str, 
-#     entity: Optional[str], 
-#     attribute: Optional[str], 
-#     context_chunks: List[Document]
-# ) -> Optional[dict]:
-#     """
-#     Attempts to extract a specific attribute (like 'age', 'founded year') from context using the LLM.
-#     If the LLM fails, falls back to regex-based numeric extraction from context.
-#     """
-#     if not llm_client:
-#         logging.error("No LLM client available for extractor pass.")
-#         return None
-
-#     context_blob = ""
-#     source_map = {}
-#     for chunk in context_chunks:
-#         text = chunk.page_content
-#         source = chunk.metadata.get("source", "unknown")
-#         marker = f"[SOURCE: {source}]"
-#         context_blob += f"\n{marker}\n{text}\n"
-#         source_map[marker] = source
-
-#     system_prompt = (
-#         "You are a high-precision data extractor. Extract only structured factual data from text.\n"
-#         "If you find the requested attribute, respond in JSON with:\n"
-#         "{\n"
-#         '  "found": true,\n'
-#         '  "value": "<the answer>",\n'
-#         '  "evidence": "<short supporting sentence>",\n'
-#         '  "source_marker": "<marker string>"\n'
-#         "}\n"
-#         "If nothing is found, respond with:\n"
-#         "{ \"found\": false }"
-#     )
-
-#     user_prompt = (
-#         f"User is asking for attribute '{attribute}' about entity '{entity}'.\n"
-#         f"Original query: '{query}'\n\n"
-#         "--- START TEXT BLOB ---\n"
-#         f"{context_blob}\n"
-#         "--- END TEXT BLOB ---\n"
-#         "Return ONLY JSON."
-#     )
-
-#     try:
-#         completion = llm_client.chat.completions.create(
-#             model=LLM_MODEL_NAME,
-#             messages=[
-#                 {"role": "system", "content": system_prompt},
-#                 {"role": "user", "content": user_prompt}
-#             ],
-#             temperature=0.0,
-#             max_tokens=400,
-#         )
-#         response_text = completion.choices[0].message.content
-#         parsed_json = _safe_json_from_text(response_text)
-
-#         if parsed_json and parsed_json.get("found"):
-#             marker = parsed_json.get("source_marker")
-#             parsed_json["source_url"] = source_map.get(marker, "unknown")
-#             return parsed_json
-
-#         # --- Regex fallback if LLM extraction failed ---
-#         logging.warning("Extractor LLM failed or returned no result. Trying regex numeric fallback...")
-#         for chunk in context_chunks:
-#             txt = chunk.page_content or ""
-#             match = config.NUMBER_REGEX.search(txt)
-#             if match:
-#                 num = match.group(0)
-#                 # Attribute-specific filters
-#                 if attribute and any(k in attribute.lower() for k in ["age", "old", "born", "birthday", "dob"]):
-#                     if len(num) <= 3 and 0 < int(num) < 130:
-#                         logging.info(f"Regex fallback: found possible age value {num}")
-#                         return {
-#                             "found": True,
-#                             "value": num,
-#                             "evidence": txt[:180],
-#                             "source_url": chunk.metadata.get("source", "unknown")
-#                         }
-#                 elif attribute and any(k in attribute.lower() for k in ["year", "founded", "established"]):
-#                     if len(num) == 4 and 1800 <= int(num) <= 2100:
-#                         logging.info(f"Regex fallback: found possible year value {num}")
-#                         return {
-#                             "found": True,
-#                             "value": num,
-#                             "evidence": txt[:180],
-#                             "source_url": chunk.metadata.get("source", "unknown")
-#                         }
-#         # --- End Regex fallback ---
-#         return None
-
-#     except Exception as e:
-#         logging.error(f"Extractor LLM pass failed: {e}")
-#         return None
-
-# # --- *** THIS IS THE "FAST" (SNIPPET) FALLBACK *** ---
-# def snippet_search_and_answer_live(
-#     query: str, 
-#     entity: Optional[str],
-#     attribute: Optional[str],
-#     intent_type: Optional[str]
-# ) -> Generator[str, None, None]:
-
-#     logging.info(f"LIVE SNIPPET FALLBACK: Performing snippet search for: {query}")
-#     yield "I didn't have that in my local knowledge base, so I performed a live web search... ⚡\n\n"
-
-#     # --------------------------------------------
-#     # 1) GOOGLE SNIPPET SEARCH (SAFE MODE)
-#     # --------------------------------------------
-#     try:
-#         results = google_search_sync(query, max_results=10)
-#     except Exception as e:
-#         logging.error(f"Live Google search failed: {e}")
-#         yield "My apologies, the live web search failed."
-#         return
-
-#     # 🚨 REWRITE: Strong guard against empty or useless snippets
-#     if (
-#         not results
-#         or all(
-#             not r.get("snippet")
-#             or not isinstance(r.get("snippet"), str)
-#             or len(r.get("snippet").strip()) == 0
-#             for r in results
-#         )
-#     ):
-#         logging.warning("Snippet search returned no usable results.")
-#         yield "I tried looking online but the snippets were empty — doing a deeper search... 🔍\n\n"
-
-#         # Jump directly to deep fallback
-#         try:
-#             yield from deep_search_and_answer_live(
-#                 query,
-#                 embed_query_text(query),
-#                 entity,
-#                 attribute,
-#                 intent_type
-#             )
-#         except Exception as e:
-#             logging.error(f"Deep fallback after snippet failure crashed: {e}")
-#             yield "Deep search also failed — please try again later."
-#         return
-
-#     # --------------------------------------------
-#     # 2) BUILD CONTEXT CHUNKS FROM SNIPPETS
-#     # --------------------------------------------
-#     context_chunks = []
-#     sources_set = set()
-
-#     for res in results:
-#         url = res.get("url")
-#         snippet = res.get("snippet")
-
-#         # Skip broken / invalid records
-#         if (
-#             not url or
-#             not isinstance(url, str) or
-#             not url.startswith("http") or
-#             not snippet
-#         ):
-#             continue
-
-#         doc = Document(
-#             page_content=snippet.strip(),
-#             metadata={"source": url}
-#         )
-
-#         context_chunks.append(doc)
-#         sources_set.add(url)
-
-#     # If still no snippets survived → deep fallback
-#     if not context_chunks:
-#         logging.warning("All snippet results were invalid. Triggering deep search.")
-#         yield "The snippet results were not useful — performing a deeper search... 🔍\n\n"
-#         yield from deep_search_and_answer_live(
-#             query,
-#             embed_query_text(query),
-#             entity,
-#             attribute,
-#             intent_type
-#         )
-#         return
-
-#     # --------------------------------------------
-#     # 3) ATTRIBUTE LOOKUP MODE (smart extractor)
-#     # --------------------------------------------
-#     if entity and attribute and intent_type == "attribute_lookup":
-#         logging.info(f"Extractor Pass: Hunting for attribute='{attribute}' in snippets.")
-
-#         extraction_result = _llm_extractor_pass(
-#             query,
-#             entity,
-#             attribute,
-#             context_chunks
-#         )
-
-#         if extraction_result and extraction_result.get("found"):
-#             logging.info("Extractor Pass: SUCCESS")
-#             yield from synthesize_smart_fact_answer(
-#                 query,
-#                 attribute,
-#                 extraction_result,
-#                 is_local=False
-#             )
-#             return
-#         else:
-#             logging.warning("Extractor Pass: FAILED. Fact not in snippets.")
-#             yield (
-#                 f"I found information about '{entity}', but I could not find a specific answer "
-#                 f"for their '{attribute}'.\n\nHere is a general summary of what I found:\n\n"
-#             )
-
-#             general_query = f"Tell me about {entity}"
-#             yield from synthesize_creative_answer_with_llm(
-#                 general_query,
-#                 context_chunks,
-#                 is_local=False
-#             )
-#             return
-
-#     # --------------------------------------------
-#     # 4) SYNTHESIS ROUTES (open vs factual)
-#     # --------------------------------------------
-#     if intent_type in ["open_question", "comparison"]:
-#         logging.info("Using CREATIVE synthesizer for open-ended snippet query.")
-#         yield "Here is a detailed breakdown I found:\n\n"
-#         yield from synthesize_creative_answer_with_llm(
-#             query,
-#             context_chunks,
-#             is_local=False
-#         )
-#     else:
-#         logging.info("Using FACTUAL synthesizer for simple snippet query.")
-#         yield "Here's what I found:\n\n"
-#         yield from synthesize_answer_with_llm(
-#             query,
-#             context_chunks,
-#             is_local=False
-#         )
-
-
-# # --- *** THIS IS THE "DEEP" (PLAYWRIGHT) FALLBACK *** ---
-# def deep_search_and_answer_live(
-#     query: str,
-#     q_emb: np.ndarray,
-#     entity: Optional[str],
-#     attribute: Optional[str],
-#     intent_type: Optional[str]
-# ) -> Generator[str, None, None]:
-#     """
-#     Optimized Deep Search:
-#     - Uses Redis for URL and answer caching.
-#     - Uses fast httpx for static pages and Playwright only for JS-heavy sites.
-#     - Caches everything (text + chunks) to Chroma and Redis.
-#     """
-#     from utils import fetch_page_fast_sync, is_html_shell, fetch_page_robust_sync
-#     from cache_redis import cache_get_url, cache_set_url
-#     logging.info(f"LIVE DEEP FALLBACK (HYBRID): Starting deep scrape for: {query}")
-
-#     yield "Performing a deeper analysis for more detail... 🕵️‍♂️\n\n"
-
-#     try:
-#         results = google_search_sync(query, max_results=6)
-#         urls = [
-#             res["url"]
-#             for res in results
-#             if res.get("url") and isinstance(res["url"], str) and res["url"].startswith("http")
-#         ]
-#     except Exception as e:
-#         logging.error(f"Live Google search failed: {e}")
-#         yield "Sorry — the live web search failed."
-#         return
-
-#     if not urls:
-#         yield "I couldn't find any relevant web pages for this question."
-#         return
-
-#     fetched_docs: List[Document] = []
-#     splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
-
-#     # --- Iterate through URLs ---
-#     for url in urls:
-#         # 1️⃣ Check Redis URL cache first
-#         cached = None
-#         try:
-#             cached = cache_get_url(url)
-#         except Exception as e:
-#             logging.warning(f"Redis cache_get_url failed for {url}: {e}")
-
-#         if cached:
-#             text, meta = cached
-#             if text:
-#                 logging.info(f"✅ Cache hit for URL: {url}")
-#                 yield f"⚡ Using cached version for {url}\n"
-#                 doc = Document(page_content=text, metadata={"source": url, **meta})
-#                 chunks = splitter.split_documents([doc])
-#                 fetched_docs.extend(chunks)
-#                 continue
-
-#         # 2️⃣ Fast static fetch first
-#         yield f"🌐 Fetching static content for {url}\n"
-#         url_str, fast_text = fetch_page_fast_sync(url)
-#         if fast_text and not is_html_shell(fast_text):
-#             logging.info(f"✅ Static fetch success for {url}")
-#             doc = Document(
-#                 page_content=fast_text,
-#                 metadata={"source": url_str, "cached_from": "fast_fetch"}
-#             )
-#             chunks = splitter.split_documents([doc])
-#             fetched_docs.extend(chunks)
-
-#             # Cache to Redis
-#             try:
-#                 cache_set_url(url, fast_text, {"cached_from": "fast_fetch"})
-#             except Exception as e:
-#                 logging.warning(f"Redis cache_set_url failed for {url}: {e}")
-#             continue
-
-#         # 3️⃣ Fallback to Playwright for JS-heavy sites
-#         yield f"🕸 Using Playwright for dynamic site: {url}\n"
-#         try:
-#             url_str, deep_text = fetch_page_robust_sync(url)
-#         except Exception as e:
-#             logging.warning(f"Playwright fetch failed for {url}: {e}")
-#             continue
-
-#         if not deep_text:
-#             logging.warning(f"⚠️ No text extracted for {url}")
-#             continue
-
-#         doc = Document(
-#             page_content=deep_text,
-#             metadata={"source": url_str, "cached_from": "playwright"}
-#         )
-#         chunks = splitter.split_documents([doc])
-#         fetched_docs.extend(chunks)
-
-#         # Cache to Redis and Chroma
-#         try:
-#             cache_set_url(url, deep_text, {"cached_from": "playwright"})
-#         except Exception as e:
-#             logging.warning(f"Redis cache_set_url failed for {url}: {e}")
-#         try:
-#             chroma.add_documents(chunks)
-#         except Exception as e:
-#             logging.warning(f"Chroma add_documents failed for {url}: {e}")
-
-#     # --- Finalize ---
-#     if not fetched_docs:
-#         yield "I found pages but couldn’t extract meaningful text (possibly JS or blocked)."
-#         return
-
-#     yield "Web pages retrieved. Analyzing and synthesizing an answer...\n\n"
-
-#     try:
-#         ranked = combined_rerank(query, q_emb, fetched_docs, use_cross_encoder=USE_CROSS_ENCODER)
-#     except Exception as e:
-#         logging.warning(f"Reranking failed: {e}")
-#         ranked = fetched_docs
-
-#     context = [d for d in ranked if len(d.page_content) > 0][:config.MAX_CONTEXT_CHUNKS]
-#     if not context:
-#         yield "I found and processed web content, but none of it seemed relevant to your question."
-#         return
-
-#     logging.info("Using CREATIVE synthesizer for deep query.")
-#     yield from synthesize_creative_answer_with_llm(query, context, is_local=False)
-
-
-# # -----------------------------------------------
-# # MAIN QUERY FUNCTION (Hybrid - FINAL ROUTER)
-# # -----------------------------------------------
-
-# def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = None) -> Generator[str, None, None]:
-#     logging.info(f"[QUERY] {query}")
-
-#     # ======================================================================
-#     # 🧠 STEP 1 — Redis Cache Check
-#     # ======================================================================
-#     cached = cache_get_answer(query)
-#     if cached:
-#         logging.info(f"Cache hit for query: {query}")
-#         yield f"⚡ Cached Answer:\n\n{cached}"
-#         return
-#     else:
-#         logging.info("Cache miss — proceeding with normal flow.")
-
-#     # ======================================================================
-#     # 🧠 STEP 2 — Embed Query
-#     # ======================================================================
-#     try:
-#         q_emb = embed_query_text(query)
-#     except Exception as e:
-#         logging.error(f"Failed to embed query: {e}")
-#         yield "There was an error processing the request."
-#         return
-
-#     # Track topic change
-#     try:
-#         new_topic, topic_sim = topic_changed(q_emb)
-#     except Exception:
-#         new_topic, topic_sim = True, 0.0
-
-#     try:
-#         _update_last_query_state_local(query, q_emb)
-#     except Exception:
-#         pass
-
-#     # ======================================================================
-#     # 🔍 STEP 3 — Local Retrieval
-#     # ======================================================================
-#     try:
-#         results = chroma.similarity_search_by_vector_with_relevance_scores(
-#             q_emb[0].tolist(),
-#             k=30
-#         )
-#         candidates = [doc for doc, score in results]
-#         scores = [score for doc, score in results]
-#     except Exception as e:
-#         logging.warning(f"Local retrieval failed: {e}")
-#         candidates, scores = [], []
-
-#     top_sim = is_local_match_strong(scores)
-#     logging.info(f"Local top similarity = {top_sim:.3f}")
-
-#     # ======================================================================
-#     # 🧠 STEP 4 — Intent Detection
-#     # ======================================================================
-#     try:
-#         entity, attribute, intent_type = detect_intent_dynamic(query, convo_history=convo_history)
-#     except Exception as e:
-#         logging.warning(f"Intent detection failed: {e}")
-#         entity, attribute, intent_type = None, None, "open_question"
-
-#     logging.info(f"Intent Detected → entity='{entity}', attribute='{attribute}', type='{intent_type}'")
-
-#     is_open_or_comparative = (
-#         intent_type in ['open_question', 'comparison'] or
-#         (intent_type == 'attribute_lookup' and attribute is None)
-#     )
-
-#     # ======================================================================
-#     # 🧠 STEP 5 — Lexical Verification
-#     # ======================================================================
-#     is_lexically_weak = False
-#     if candidates:
-#         try:
-#             test_docs = candidates[:config.TOP_LEXICAL_DOCS]
-#             test_texts = [d.page_content or "" for d in test_docs]
-#             lex_scores = _lexical_score(query, test_texts)
-#             lex_max = float(np.max(lex_scores)) if lex_scores.size else 0.0
-
-#             if lex_max < config.LEXICAL_THRESHOLD:
-#                 is_lexically_weak = True
-#                 logging.warning(f"Lexical overlap is WEAK ({lex_max:.3f}).")
-#             else:
-#                 logging.info(f"Lexical overlap is strong ({lex_max:.3f}).")
-#         except Exception:
-#             pass
-
-#     # ======================================================================
-#     # 🌍 STEP 6 — Decide Local vs Web Search
-#     # ======================================================================
-#     if (top_sim < config.BEST_SCORE_WEAK) or is_lexically_weak or is_open_or_comparative:
-
-#         add_query_to_indexing_queue(query)
-
-#         logging.info("ROUTER: Snippet Fallback")
-#         full_response = ""
-
-#         try:
-#             for chunk in snippet_search_and_answer_live(query, entity, attribute, intent_type):
-#                 full_response += chunk
-#                 yield chunk
-#         except Exception as e:
-#             logging.warning(f"Snippet fallback error: {e}")
-#             yield "An error occurred while performing the fast web fallback."
-
-#         # Cache the snippet response
-#         if full_response.strip():
-#             cache_set_answer(query, full_response)
-
-#         # Deep search only for open questions
-#         if is_open_or_comparative:
-#             logging.info("ROUTER: Deep Fallback")
-#             yield "\n\n---\n*Performing a deeper analysis for more detail...* 🕵️‍♂️\n\n"
-
-#             deep_response = ""
-#             try:
-#                 for chunk in deep_search_and_answer_live(query, q_emb, entity, attribute, intent_type):
-#                     deep_response += chunk
-#                     yield chunk
-
-#                 if deep_response.strip():
-#                     cache_set_answer(query, deep_response)
-
-#             except Exception as e:
-#                 logging.warning(f"Deep fallback error: {e}")
-#                 yield "An error occurred during deeper web search."
-
-#         return
-
-#     # ======================================================================
-#     # ⚡ FAST PATH — Local Knowledge Base
-#     # ======================================================================
-#     logging.info("Local KB strong → Local Answer Path")
-#     full_response = ""
-
-#     # Confident shortcut
-#     if (top_sim > config.HIGH_CONFIDENCE_THRESHOLD and
-#         intent_type == "attribute_lookup" and
-#         not is_lexically_weak):
-
-#         context = candidates[:config.MAX_CONTEXT_CHUNKS]
-#     else:
-#         try:
-#             selected = mmr_select(query, q_emb, candidates)
-#             ranked = combined_rerank(query, q_emb, selected, use_cross_encoder=USE_CROSS_ENCODER)
-#             context = [d for d in ranked if d.page_content][:config.MAX_CONTEXT_CHUNKS]
-#         except Exception:
-#             context = candidates[:config.MAX_CONTEXT_CHUNKS]
-
-#     if not context:
-#         yield "The knowledge base does not contain this information."
-#         return
-
-#     # ======================================================================
-#     # 🔎 NEW: Entity Presence Verification
-#     # ======================================================================
-#     try:
-#         if entity:
-#             context_text = " ".join([(c.page_content or "").lower() for c in context])
-
-#             if entity.lower() not in context_text:
-#                 logging.warning(f"Entity '{entity}' missing → Force snippet + deep search")
-
-#                 yield "\n\nI couldn't find enough reliable local information. Searching the web instead... 🔍\n\n"
-
-#                 # Re-run snippet
-#                 snippet_response = ""
-#                 for chunk in snippet_search_and_answer_live(query, entity, attribute, intent_type):
-#                     snippet_response += chunk
-#                     yield chunk
-
-#                 if snippet_response.strip():
-#                     cache_set_answer(query, snippet_response)
-
-#                 # Deep fallback for open/comparative
-#                 if intent_type in ["open_question", "comparison"]:
-#                     deep_response = ""
-#                     for chunk in deep_search_and_answer_live(query, q_emb, entity, attribute, intent_type):
-#                         deep_response += chunk
-#                         yield chunk
-#                     if deep_response.strip():
-#                         cache_set_answer(query, deep_response)
-
-#                 return
-#     except Exception:
-#         pass
-
-#     # ======================================================================
-#     # 🧪 STEP 7 — Smart Extractor + Regex Fallback
-#     # ======================================================================
-#     try:
-#         if intent_type == "attribute_lookup" and entity and attribute:
-#             extraction_result = _llm_extractor_pass(query, entity, attribute, context)
-
-#             if extraction_result and extraction_result.get("found"):
-#                 for chunk in synthesize_smart_fact_answer(query, attribute, extraction_result, is_local=True):
-#                     full_response += chunk
-#                     yield chunk
-#                 cache_set_answer(query, full_response)
-#                 return
-
-#             # Regex fallback
-#             for c in context:
-#                 txt = c.page_content or ""
-#                 match = config.NUMBER_REGEX.search(txt)
-#                 if match:
-#                     num = match.group(0)
-#                     if "age" in attribute.lower() and num.isdigit() and 0 < int(num) < 130:
-#                         response = f"{entity} is approximately {num} years old (based on local context)."
-#                         cache_set_answer(query, response)
-#                         yield response
-#                         return
-
-#     except Exception:
-#         pass
-
-#     # ======================================================================
-#     # 🎨 STEP 8 — Creative / Factual Synthesis
-#     # ======================================================================
-#     try:
-#         if intent_type in ["open_question", "comparison"]:
-#             for chunk in synthesize_creative_answer_with_llm(query, context, is_local=True):
-#                 full_response += chunk
-#                 yield chunk
-#         else:
-#             for chunk in synthesize_answer_with_llm(query, context, is_local=True):
-#                 full_response += chunk
-#                 yield chunk
-
-#         if full_response.strip():
-#             cache_set_answer(query, full_response)
-
-#     except Exception:
-#         yield "An error occurred while generating the answer."
-
-# # End of rag_core_safe.py
-
 
 # rag_core.py
 """
@@ -1138,7 +15,7 @@ import logging
 import re
 import json
 import concurrent.futures
-from typing import List, Tuple, Optional, Generator
+from typing import List, Dict, Tuple, Optional, Generator
 from urllib.parse import urlparse
 from datetime import datetime
 import httpx
@@ -1159,6 +36,8 @@ from utils import (
 )
 import config
 from cache_redis import cache_get_answer, cache_set_answer
+
+from knowledge_graph import build_kg_context_for_query  # NEW
 
 # Local last-query tracking (simple)
 _LAST_QUERY_EMB: Optional[np.ndarray] = None
@@ -1322,6 +201,104 @@ def mmr_select(query: str, q_emb: np.ndarray, candidates: List[Document],
         selected_embs.append(text_embs[sel_i])
         remaining.remove(sel_i)
     return selected_docs
+
+
+def _rerank_web_results_fast(
+    query: str,
+    entity: Optional[str],
+    raw_results: List[Dict],
+    top_k: int = 6,
+    min_score: float = 0.35,
+) -> List[Dict]:
+    """
+    Fast, fully dynamic reranker for Google results.
+
+    Uses:
+      - semantic similarity (embeddings)
+      - entity lexical signal (name in title/snippet)
+
+    No cross-encoder and no hard-coded domain blocking.
+    """
+
+    if not raw_results:
+        return []
+
+    texts = []
+    for r in raw_results:
+        title = r.get("title") or ""
+        snippet = r.get("snippet") or ""
+        texts.append(f"{title} {snippet}".strip())
+
+    # 1) Query embedding + semantic similarity
+    try:
+        q_emb = embed_query_text(query)  # shape (1, d)
+        doc_embs = embed_texts(texts)    # shape (n, d)
+        if doc_embs.size > 0:
+            sem_scores = cosine_sim(q_emb, doc_embs)[0]  # (n,)
+        else:
+            sem_scores = np.zeros(len(raw_results), dtype=float)
+    except Exception as e:
+        logging.warning(f"[WEB] Semantic scoring failed: {e}")
+        sem_scores = np.zeros(len(raw_results), dtype=float)
+
+    # 2) Entity lexical score (how many times entity appears)
+    ent_scores = np.zeros(len(raw_results), dtype=float)
+    if entity:
+        e_low = entity.lower()
+        # also consider last name token if present
+        tokens = [t for t in e_low.split() if t]
+        last_name = tokens[-1] if tokens else None
+
+        for i, r in enumerate(raw_results):
+            title = (r.get("title") or "").lower()
+            snippet = (r.get("snippet") or "").lower()
+            score = 0.0
+            if e_low in title:
+                score += 1.5
+            if e_low in snippet:
+                score += 1.0
+            if last_name and last_name in title:
+                score += 0.5
+            if last_name and last_name in snippet:
+                score += 0.25
+            ent_scores[i] = score
+
+    # 3) Normalize helper
+    def _norm(arr):
+        arr = np.array(arr, dtype=float)
+        if arr.size == 0:
+            return arr
+        mn, mx = float(np.min(arr)), float(np.max(arr))
+        if mx - mn < 1e-9:
+            return np.zeros_like(arr)
+        return (arr - mn) / (mx - mn + 1e-12)
+
+    sem_norm = _norm(sem_scores)
+    ent_norm = _norm(ent_scores)
+
+    # 4) Final score – tune weights as needed
+    final_scores = 0.65 * sem_norm + 0.35 * ent_norm
+
+    idxs = np.argsort(final_scores)[::-1]
+    ranked: List[Dict] = []
+    for i in idxs:
+        if final_scores[i] < min_score:
+            continue
+        r = raw_results[i].copy()
+        r["_score"] = float(final_scores[i])
+        ranked.append(r)
+        if len(ranked) >= top_k:
+            break
+
+    if ranked:
+        logging.info(
+            f"[WEB] Fast rerank: {len(raw_results)}→{len(ranked)} "
+            f"(top={ranked[0].get('url')}, score={ranked[0]['_score']:.3f})"
+        )
+    else:
+        logging.info("[WEB] Fast rerank dropped all results (no score above threshold).")
+
+    return ranked
 
 
 def combined_rerank(query: str, q_emb: np.ndarray, docs: List[Document],
@@ -1590,225 +567,9 @@ def _llm_extractor_pass(
         logging.error(f"Extractor LLM pass failed: {e}")
         return None
 
-
 # -------------------------
 # FAST (SNIPPET) LIVE FALLBACK
 # -------------------------
-# def snippet_search_and_answer_live(
-#     query: str,
-#     entity: Optional[str],
-#     attribute: Optional[str],
-#     intent_type: Optional[str]
-# ) -> Generator[str, None, None]:
-#     logging.info(f"LIVE SNIPPET FALLBACK: Performing snippet search for: {query}")
-#     yield "I didn't have that in my local knowledge base, so I performed a live web search... ⚡\n\n"
-#     try:
-#         results = google_search_sync(query, max_results=10)
-#     except Exception as e:
-#         logging.error(f"Live Google search failed: {e}")
-#         yield "My apologies, the live web search failed."
-#         return
-
-#     if not results or all(not r.get("snippet") for r in results):
-#         logging.warning("Snippet search returned no usable results.")
-#         yield "I tried looking online but did not get enough information to answer. Let me try a deeper search... 🔍\n\n"
-#         for chunk in deep_search_and_answer_live(query, embed_query_text(query), entity, attribute, intent_type):
-#             yield chunk
-#         return
-
-#     context_chunks = []
-#     sources_set = set()
-#     for res in results:
-#         url = res.get("url")
-#         snippet = res.get("snippet")
-#         if not url or not isinstance(url, str):
-#             continue
-#         if not url.startswith("http"):
-#             continue
-#         doc = Document(page_content=snippet or "", metadata={"source": url})
-#         context_chunks.append(doc)
-#         sources_set.add(url)
-
-#     if entity and attribute and intent_type == "attribute_lookup":
-#         logging.info(f"Extractor Pass: Hunting for attribute='{attribute}' in snippets.")
-#         extraction_result = _llm_extractor_pass(query, entity, attribute, context_chunks)
-#         if extraction_result and extraction_result.get("found"):
-#             logging.info("Extractor Pass: SUCCESS")
-#             for chunk in synthesize_smart_fact_answer(query, attribute, extraction_result, is_local=False):
-#                 yield chunk
-#             return
-#         else:
-#             logging.warning("Extractor Pass: FAILED. Fact not in snippets.")
-#             yield (
-#                 f"I found information about '{entity}', but I could not find a specific answer for "
-#                 f"their '{attribute}'.\n\nHere is a general summary of what I found:\n\n"
-#             )
-#             general_query = f"Tell me about {entity}"
-#             for chunk in synthesize_creative_answer_with_llm(general_query, context_chunks, is_local=False):
-#                 yield chunk
-#             return
-
-#     if intent_type in ["open_question", "comparison", "definition", "fact_lookup", "recommendation"]:
-#         logging.info("Using CREATIVE synthesizer for open-ended snippet query.")
-#         yield "Here is a detailed breakdown I found:\n\n"
-#         for chunk in synthesize_creative_answer_with_llm(query, context_chunks, is_local=False):
-#             yield chunk
-#     else:
-#         logging.info("Using FACTUAL synthesizer for simple snippet query.")
-#         yield "Here's what I found:\n\n"
-#         for chunk in synthesize_answer_with_llm(query, context_chunks, is_local=False):
-#             yield chunk  #old working code
-
-FINANCE_KEYWORDS = [
-    "stock", "stocks", "market", "sensex", "nifty", "equity", "share",
-    "shares", "ipo", "dividend", "multibagger", "invest", "investment",
-    "portfolio", "returns", "profit", "nse", "bse", "sebi", "mutual fund",
-    "index", "sector", "growth", "valuation"
-]
-
-FINANCE_DOMAINS = {
-    "moneycontrol.com": 5.0,
-    "economictimes.com": 5.0,
-    "livemint.com": 5.0,
-    "business-standard.com": 5.0,
-    "financialexpress.com": 5.0,
-    "reuters.com": 5.0,
-    "nseindia.com": 5.0,
-    "bseindia.com": 5.0,
-    "groww.in": 4.0,
-    "zerodha.com": 4.0,
-    "investopedia.com": 4.0,
-    "yahoo.com": 3.0,
-}
-
-BAD_DOMAINS = {
-    "reddit.com": -3.0,
-    "3dprinting": -5.0,
-    "3dsystems": -5.0,
-    "treasury.gov": -4.0,
-    "pwc.com": -3.0,
-    "cdp.net": -3.0,
-}
-
-
-
-
-# def snippet_search_and_answer_live(
-#     query: str,
-#     entity: Optional[str],
-#     attribute: Optional[str],
-#     intent_type: Optional[str]
-# ) -> Generator[str, None, None]:
-
-#     logging.info(f"LIVE SNIPPET FALLBACK: Performing snippet search for: {query}")
-#     yield "I didn't have that in my local knowledge base, so I performed a live web search... ⚡\n\n"
-
-#     # -------------------------------
-#     # 1. Google search
-#     # -------------------------------
-#     try:
-#         results = google_search_sync(query, max_results=20)  # fetch 20 for better ranking
-#     except Exception as e:
-#         logging.error(f"Live Google search failed: {e}")
-#         yield "My apologies, the live web search failed."
-#         return
-
-#     if not results:
-#         yield "I couldn't find online data for this query."
-#         return
-
-#     # -------------------------------
-#     # 2. Extract snippets & URLs
-#     # -------------------------------
-#     snippets = []
-#     urls = []
-
-#     for r in results:
-#         snip = r.get("snippet")
-#         url = r.get("url")
-
-#         if not snip or not url:
-#             continue
-#         if not isinstance(url, str) or not url.startswith("http"):
-#             continue
-
-#         snippets.append(snip)
-#         urls.append(url)
-
-#     if not snippets:
-#         yield "Search returned no readable content."
-#         return
-
-#     # -------------------------------
-#     # 3. Hybrid Snippet Scoring
-#     # -------------------------------
-#     try:
-#         q_emb = embed_query_text(query)
-#         ranking = hybrid_snippet_score(query, q_emb, snippets)
-#     except Exception as e:
-#         logging.warning(f"Hybrid scoring failed: {e}")
-#         ranking = list(enumerate([1.0] * len(snippets)))  # fallback
-
-#     # Top 10 best snippets
-#     TOP_K = 10
-#     best_indices = [idx for idx, score in ranking[:TOP_K]]
-
-#     # -------------------------------
-#     # 4. Build RAG context Documents
-#     # -------------------------------
-#     context_chunks = []
-#     for idx in best_indices:
-#         context_chunks.append(
-#             Document(
-#                 page_content=snippets[idx],
-#                 metadata={"source": urls[idx]}
-#             )
-#         )
-
-#     # -------------------------------
-#     # 5. Attribute Lookup via Extractor
-#     # -------------------------------
-#     if entity and attribute and intent_type == "attribute_lookup":
-#         logging.info(f"Extractor Pass: Hunting for attribute='{attribute}' in snippets.")
-#         extraction_result = _llm_extractor_pass(query, entity, attribute, context_chunks)
-
-#         if extraction_result and extraction_result.get("found"):
-#             logging.info("Extractor Pass: SUCCESS")
-#             for chunk in synthesize_smart_fact_answer(
-#                 query, attribute, extraction_result, is_local=False
-#             ):
-#                 yield chunk
-#             return
-
-#         logging.warning("Extractor Pass: FAILED. Fact not in snippets.")
-#         yield (
-#             f"I found information about '{entity}', but could not find the specific '{attribute}'.\n\n"
-#             f"Here is what I found:\n\n"
-#         )
-
-#         general_query = f"Tell me about {entity}"
-#         for chunk in synthesize_creative_answer_with_llm(general_query, context_chunks, is_local=False):
-#             yield chunk
-#         return
-
-#     # -------------------------------
-#     # 6. Open-ended questions → Creative mode
-#     # -------------------------------
-#     if intent_type in ["open_question", "comparison", "definition", "fact_lookup", "recommendation"]:
-#         logging.info("Using CREATIVE synthesizer for open-ended snippet query.")
-#         yield "Here is a detailed breakdown I found:\n\n"
-#         for chunk in synthesize_creative_answer_with_llm(query, context_chunks, is_local=False):
-#             yield chunk
-#         return
-
-#     # -------------------------------
-#     # 7. Factual → precise answer mode
-#     # -------------------------------
-#     logging.info("Using FACTUAL synthesizer for simple snippet query.")
-#     yield "Here's what I found:\n\n"
-#     for chunk in synthesize_answer_with_llm(query, context_chunks, is_local=False):
-#         yield chunk  #new code with Uses hybrid ranking (semantic + lexical + quality)
-
 
 def snippet_search_and_answer_live(
     query: str,
@@ -1816,79 +577,99 @@ def snippet_search_and_answer_live(
     attribute: Optional[str],
     intent_type: Optional[str]
 ) -> Generator[str, None, None]:
-
     logging.info(f"LIVE SNIPPET FALLBACK: Performing snippet search for: {query}")
     yield "I didn't have that in my local knowledge base, so I performed a live web search... ⚡\n\n"
 
-    results = google_search_sync(query, max_results=25)
+    # 🔍 Build a slightly smarter Google query for attribute lookups
+    search_q = query
+    if entity and attribute:
+        attr = attribute.lower()
+        # normalize some common attributes
+        if any(k in attr for k in ("wife", "husband", "spouse", "partner")):
+            attr_term = "spouse"
+        elif "age" in attr or "old" in attr:
+            attr_term = "age"
+        elif any(k in attr for k in ("birth", "born", "birthday", "dob")):
+            attr_term = "date of birth"
+        elif "party" in attr:
+            attr_term = "political party"
+        else:
+            attr_term = attr
+        search_q = f"\"{entity}\" {attr_term}"
 
-    if not results:
-        yield "I couldn't find online data."
+    logging.info(f"[WEB] Using search query: {search_q}")
+
+    # 1) Call Google CSE
+    try:
+        raw_results = google_search_sync(search_q, max_results=10)
+    except Exception as e:
+        logging.error(f"Live Google search failed: {e}")
+        yield "My apologies, the live web search failed."
         return
 
-    # -------------------------------
-    # Extract and filter FINANCE-ONLY snippets
-    # -------------------------------
-    filtered_snippets = []
-    filtered_urls = []
-
-    for r in results:
-        snip = r.get("snippet", "")
-        url = r.get("url", "")
-
-        if not snip or not url.startswith("http"):
-            continue
-
-        # FINANCE KEYWORD CHECK
-        if not any(k.lower() in snip.lower() for k in FINANCE_KEYWORDS):
-            continue
-
-        # DOMAIN RELEVANCE BOOST/PENALTY
-        domain = urlparse(url).netloc.lower()
-        boost = 0.0
-
-        for good, val in FINANCE_DOMAINS.items():
-            if good in domain:
-                boost = val
-
-        for bad, val in BAD_DOMAINS.items():
-            if bad in domain:
-                boost = val
-
-        filtered_snippets.append((snip, boost))
-        filtered_urls.append(url)
-
-    if not filtered_snippets:
-        yield "I searched online but could not find any Indian stock-related results.  I am switching to a deeper search... 🔍\n\n"
-        yield from deep_search_and_answer_live(query, embed_query_text(query), entity, attribute, intent_type)
+    # 2) If nothing, go straight to deep search
+    if not raw_results or all(not r.get("snippet") for r in raw_results):
+        logging.warning("Snippet search returned no usable results.")
+        yield "I tried looking online but did not get enough information to answer. Let me try a deeper search... 🔍\n\n"
+        for chunk in deep_search_and_answer_live(query, embed_query_text(query), entity, attribute, intent_type):
+            yield chunk
         return
 
-    # -------------------------------
-    # Hybrid scoring (semantic + lexical + snippet quality)
-    # -------------------------------
-    query_emb = embed_query_text(query)
-    only_snippets = [s for s,b in filtered_snippets]
+    # 3) Fast rerank to keep only truly relevant results (dynamic, no domain list)
+    results = _rerank_web_results_fast(query=search_q, entity=entity, raw_results=raw_results, top_k=6, min_score=0.2)
 
-    ranking = hybrid_snippet_score(query, query_emb, only_snippets)
+    if not results or all(not r.get("snippet") for r in results):
+        logging.warning("Snippet search returned no usable results after fast reranking.")
+        yield "I tried looking online but did not get enough information to answer. Let me try a deeper search... 🔍\n\n"
+        for chunk in deep_search_and_answer_live(query, embed_query_text(query), entity, attribute, intent_type):
+            yield chunk
+        return
 
-    # Apply domain boost
-    ranking = [(idx, score + filtered_snippets[idx][1]) for idx, score in ranking]
+    # 4) Build context chunks from the filtered results
+    context_chunks: List[Document] = []
+    sources_set = set()
+    for res in results:
+        url = res.get("url")
+        snippet = res.get("snippet") or ""
+        if not url or not isinstance(url, str):
+            continue
+        if not url.startswith("http"):
+            continue
+        doc = Document(page_content=snippet, metadata={"source": url})
+        context_chunks.append(doc)
+        sources_set.add(url)
 
-    ranking.sort(key=lambda x: x[1], reverse=True)
+    # 5) Attribute lookup path (use extractor pass)
+    if entity and attribute and intent_type == "attribute_lookup":
+        logging.info(f"Extractor Pass: Hunting for attribute='{attribute}' in snippets.")
+        extraction_result = _llm_extractor_pass(query, entity, attribute, context_chunks)
+        if extraction_result and extraction_result.get("found"):
+            logging.info("Extractor Pass: SUCCESS")
+            for chunk in synthesize_smart_fact_answer(query, attribute, extraction_result, is_local=False):
+                yield chunk
+            return
+        else:
+            logging.warning("Extractor Pass: FAILED. Fact not in snippets.")
+            yield (
+                f"I found information about '{entity}', but I could not find a specific answer for "
+                f"their '{attribute}'.\n\nHere is a general summary of what I found:\n\n"
+            )
+            general_query = f"Tell me about {entity}"
+            for chunk in synthesize_creative_answer_with_llm(general_query, context_chunks, is_local=False):
+                yield chunk
+            return
 
-    top_k = 10
-    best_indices = [idx for idx, _ in ranking[:top_k]]
-
-    context_chunks = [
-        Document(
-            page_content=only_snippets[i],
-            metadata={"source": filtered_urls[i]}
-        ) for i in best_indices
-    ]
-
-    yield "Here is what I found:\n\n"
-    for chunk in synthesize_creative_answer_with_llm(query, context_chunks, is_local=False):
-        yield chunk  #this code is for more accurate precision on stocks
+    # 6) Open / fact / recommendation style queries – synthesis
+    if intent_type in ["open_question", "comparison", "definition", "fact_lookup", "recommendation"]:
+        logging.info("Using CREATIVE synthesizer for open-ended snippet query.")
+        yield "Here is a detailed breakdown I found:\n\n"
+        for chunk in synthesize_creative_answer_with_llm(query, context_chunks, is_local=False):
+            yield chunk
+    else:
+        logging.info("Using FACTUAL synthesizer for simple snippet query.")
+        yield "Here's what I found:\n\n"
+        for chunk in synthesize_answer_with_llm(query, context_chunks, is_local=False):
+            yield chunk
 
 
 # -------------------------
@@ -2063,6 +844,32 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
         entity, attribute, intent_type = None, None, "open_question"
     logging.info(f"Intent: entity='{entity}', attribute='{attribute}', type='{intent_type}'")
 
+    # --- NEW: Knowledge Graph pre-check ---
+    kg_context_doc = None
+    kg_direct_answer = None
+    try:
+        kg_context_doc, kg_direct_answer = build_kg_context_for_query(
+            query=query,
+            entity=entity,
+            attribute=attribute,
+            max_hops=2,
+        )
+    except Exception as e:
+        logging.debug(f"[KG] Failed to build KG context: {e}")
+        kg_context_doc, kg_direct_answer = None, None
+
+    # If we have a very structured attribute lookup and KG can answer it directly,
+    # we can short-circuit here for maximum precision.
+    if kg_direct_answer and intent_type == "attribute_lookup":
+        logging.info("[KG] Returning direct attribute answer from knowledge graph.")
+        try:
+            cache_set_answer(query, kg_direct_answer)
+        except Exception:
+            pass
+        yield kg_direct_answer
+        return
+    # --- END NEW ---
+
     is_open_or_comparative = (
         intent_type in [
             "open_question", "comparison", "definition",
@@ -2158,6 +965,15 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
         logging.info("No context selected from rerank.")
         yield "The provided knowledge base does not contain this information."
         return
+
+    # --- NEW: augment local context with KG facts if available ---
+    try:
+        if kg_context_doc is not None:
+            logging.info("[KG] Augmenting local context with knowledge-graph facts.")
+            context = [kg_context_doc] + context
+    except Exception as e:
+        logging.debug(f"[KG] Failed to augment context: {e}")
+    # --- END NEW ---
 
     # Attribute/entity presence sanity checks
     try:
