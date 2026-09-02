@@ -15,13 +15,11 @@ import logging
 import threading
 import asyncio
 from typing import List, Tuple, Optional
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 
 import numpy as np
 import httpx
 import requests
-import trafilatura
-from urllib.parse import quote_plus, urlparse
 from bs4 import BeautifulSoup
 
 # Playwright for robust dynamic fetches (async)
@@ -32,11 +30,22 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 
 # local imports (adjust paths/names to your project)
 import config
+# Pure, dependency-light scoring helpers. Re-exported below so existing callers
+# can keep importing them from utils.
+from scoring import (
+    distance_to_similarity,
+    normalize_scores,
+    normalize_intent,
+    clean_attribute,
+    is_time_sensitive,
+    detect_country,
+    looks_like_task_request,
+    INTENT_TYPES,
+)
 from factory import (
     get_spacy_model,
     embeddings,
     EMBEDDING_DIM,
-    reranker,
     llm_client,
     LLM_MODEL_NAME,
 )
@@ -84,7 +93,20 @@ def _retry(func=None, *, tries: int = 3, delay: float = 1.0, backoff: float = 2.
 # -------------------------
 # Google Custom Search helpers (sync + async)
 # -------------------------
-def google_search_sync(query: str, max_results: int = 10) -> List[dict]:
+def google_search_sync(query: str, max_results: int = 10,
+                       country: Optional[str] = None,
+                       date_restrict: Optional[str] = None) -> List[dict]:
+    """
+    Google Custom Search.
+
+    `country` sets `gl`, which biases results to that region — without it a
+    question about Indian mutual funds returned Vanguard and Forbes, US pages
+    that match the words but cannot answer it.
+
+    `date_restrict` sets Google's freshness filter ("d7", "m3", "y1"). A question
+    about a specific recent month is unanswerable from pages written years ago,
+    and the generic ever-green articles Google prefers crowd those pages out.
+    """
     if not getattr(config, "GOOGLE_API_KEY", None) or not getattr(config, "CUSTOM_GOOGLE_CX", None):
         raise RuntimeError("Google API key / CX not configured")
 
@@ -95,6 +117,10 @@ def google_search_sync(query: str, max_results: int = 10) -> List[dict]:
         "cx": config.CUSTOM_GOOGLE_CX,
         "num": min(max_results, 10),
     }
+    if country:
+        params["gl"] = country
+    if date_restrict:
+        params["dateRestrict"] = date_restrict
     try:
         with httpx.Client(timeout=10.0, headers=HEADERS, follow_redirects=True) as client:
             resp = client.get(base, params=params)
@@ -171,14 +197,21 @@ def fetch_via_scrapingbee_sync(url: str, api_key: Optional[str] = None, render_j
 # -------------------------
 # Async-fast fetch (httpx) with ScrapingBee fallback via thread
 # -------------------------
-async def fetch_page_fast_async(url: str) -> Tuple[str, str]:
+async def fetch_page_fast_async(url: str, allow_scrapingbee: bool = True,
+                                timeout: float = 10.0) -> Tuple[str, str]:
     """
-    Fast async fetch using httpx. If blocked or content too small, falls back to ScrapingBee
-    executed in a thread to avoid blocking the event loop.
-    Returns (url, cleaned_html_text) or (url, "") on failure.
+    Fast async fetch using httpx, optionally falling back to ScrapingBee.
+
+    Set allow_scrapingbee=False for a strictly-bounded pass. The ScrapingBee
+    fallback runs in a thread executor, and a thread cannot be cancelled: an
+    enclosing asyncio.wait_for() stops awaiting but the ThreadPoolExecutor
+    context manager still blocks until the request finishes, so the call
+    overruns its nominal timeout (measured: a 12s bound taking 21s).
+
+    Returns (url, cleaned_text) or (url, "") on failure.
     """
     try:
-        async with httpx.AsyncClient(timeout=10.0, headers=HEADERS, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=timeout, headers=HEADERS, follow_redirects=True) as client:
             r = await client.get(url)
             if r.status_code == 200:
                 html = r.text or ""
@@ -189,6 +222,9 @@ async def fetch_page_fast_async(url: str) -> Tuple[str, str]:
             # If blocked/403 or small content, fall through to scrapingbee fallback
     except Exception as e:
         logging.debug(f"fetch_page_fast_async primary httpx failed for {url}: {e}")
+
+    if not allow_scrapingbee:
+        return url, ""
 
     # If we get here, either non-200 or content too small — try ScrapingBee fallback in thread
     scrapingbee_key = getattr(config, "SCRAPINGBEE_API_KEY", None) or os.getenv("SCRAPINGBEE_API_KEY")
@@ -234,9 +270,13 @@ async def fetch_page_robust_async(url: str) -> Tuple[str, str]:
             browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
             context = await browser.new_context(user_agent=HEADERS["User-Agent"])
             page = await context.new_page()
-            # block heavy resources
+            # Block heavy resources to speed up the fetch, but NOT "script":
+            # Playwright is only used as the fallback for pages that httpx
+            # already failed to extract, i.e. JavaScript-rendered pages. Aborting
+            # script requests stops that JS from running, so the page returns the
+            # same empty shell httpx got and the slow path buys nothing.
             async def route_cb(route, request):
-                if request.resource_type in ("image", "stylesheet", "media", "font", "script", "manifest"):
+                if request.resource_type in ("image", "stylesheet", "media", "font", "manifest"):
                     await route.abort()
                 else:
                     await route.continue_()
@@ -341,33 +381,173 @@ fetch_page = fetch_page_sync
 # -------------------------
 # clean_html and extraction
 # -------------------------
+# id/class/role values that mark site chrome rather than article content.
+_CHROME_RE = re.compile(
+    r"(^|[-_ ])(nav|navbar|menu|topbar|header|footer|sidebar|side-bar|breadcrumb|"
+    r"cookie|consent|banner|advert|\bads?\b|promo|subscribe|newsletter|social|share|"
+    r"related|recommend|widget|toolbar|pagination|modal|popup|drawer|offcanvas|"
+    r"login|signup|sign-up|skip-link)([-_ ]|$)",
+    re.I,
+)
+
+_BOILERPLATE_PHRASES = (
+    "cookie", "subscribe", "terms of", "privacy polic", "advertisement",
+    "careers", "all rights reserved", "sign up", "log in", "login",
+)
+
+
+def _attr_text(el) -> str:
+    parts = []
+    for attr in ("id", "class", "role", "aria-label", "data-testid"):
+        v = el.get(attr)
+        if not v:
+            continue
+        parts.append(" ".join(v) if isinstance(v, list) else str(v))
+    return " ".join(parts)
+
+
+def _link_density(el) -> float:
+    """Fraction of an element's text that sits inside links. Nav is ~1.0."""
+    text = el.get_text(" ", strip=True)
+    if not text:
+        return 1.0
+    linked = " ".join(a.get_text(" ", strip=True) for a in el.find_all("a"))
+    return len(linked) / max(len(text), 1)
+
+
+def _table_to_text(table) -> str:
+    """Render a table as pipe-separated rows, preserving the data grid."""
+    rows = []
+    for tr in table.find_all("tr"):
+        cells = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
+        cells = [c for c in cells if c]
+        if cells:
+            rows.append(" | ".join(cells))
+    return "\n".join(rows)
+
+
 def clean_html(html: str) -> str:
+    """
+    Extract readable content from a page.
+
+    Three things the previous version got wrong, all observed live on a
+    "best mutual funds" page:
+
+    * Navigation survived. The page had no <nav> element, so stripping tag names
+      missed it entirely and the menu came through as <li> text. The answer then
+      "listed" nav links — "Invest in World's Best Brands", "Mutual Funds Better
+      Than FD" — as if they were funds. Chrome is now removed by id/class/role
+      pattern AND by link density, which catches menus regardless of markup.
+    * Tables were dropped. `find_all` never looked at <table>, so every price
+      table, fund list and comparison grid — exactly the data these questions
+      need — was discarded. Tables are now rendered as pipe-separated rows.
+    * Nested containers were extracted repeatedly: matching `section` and
+      `article` as well as their inner `p`/`li` duplicated the same text several
+      times, wasting the context budget. Output is now de-duplicated.
+    """
     if not html:
         return ""
-    soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style", "nav", "footer", "header", "aside", "form", "noscript"]):
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        return ""
+
+    for tag in soup(["script", "style", "nav", "footer", "header", "aside", "form",
+                     "noscript", "svg", "button", "select", "iframe", "template"]):
         try:
             tag.decompose()
         except Exception:
             pass
-    main = soup.find("main") or soup.find("article") or soup.body or soup
-    if main is None:
+
+    # Remove containers whose id/class/role marks them as site chrome.
+    for el in soup.find_all(attrs={"class": True}) + soup.find_all(attrs={"id": True}):
+        try:
+            if _CHROME_RE.search(_attr_text(el)):
+                el.decompose()
+        except Exception:
+            continue
+
+    root = soup.find("main") or soup.find("article") or soup.body or soup
+    if root is None:
         return ""
-    texts: List[str] = []
-    for el in main.find_all(["h1", "h2", "h3", "h4", "h5", "p", "li", "section", "article"]):
-        text = el.get_text(" ", strip=True)
-        if not text:
+
+    blocks: List[str] = []
+
+    # Tables first, then remove them so their cells are not re-extracted below.
+    for table in root.find_all("table"):
+        try:
+            rendered = _table_to_text(table)
+            if rendered and len(rendered) > 40:
+                blocks.append(rendered)
+            table.decompose()
+        except Exception:
             continue
-        lower = text.lower()
-        if len(text.split()) < 3 and getattr(config, "NUMBER_REGEX", None) and config.NUMBER_REGEX.search(text):
-            texts.append(text)
+
+    # Leaf-ish text blocks only — no section/article, which just duplicate children.
+    for el in root.find_all(["h1", "h2", "h3", "h4", "h5", "p", "li", "dd", "blockquote"]):
+        try:
+            text = el.get_text(" ", strip=True)
+            if not text:
+                continue
+            words = text.split()
+            lower = text.lower()
+
+            if any(p in lower for p in _BOILERPLATE_PHRASES):
+                continue
+
+            # Keep a short line only when it carries a number (a data point).
+            if len(words) < 5:
+                if len(words) >= 2 and getattr(config, "NUMBER_REGEX", None) \
+                        and config.NUMBER_REGEX.search(text):
+                    blocks.append(text)
+                continue
+
+            # Link-dense list items are menus. Keep them only if they also carry
+            # figures, since a fund/stock row is often a link plus its numbers.
+            if el.name == "li" and _link_density(el) > 0.6:
+                has_number = bool(getattr(config, "NUMBER_REGEX", None)
+                                  and config.NUMBER_REGEX.search(text))
+                if not has_number:
+                    continue
+
+            blocks.append(text)
+        except Exception:
             continue
-        if len(text.split()) < 5:
+
+    # De-duplicate while preserving order: repeated nav blocks are common.
+    seen, out = set(), []
+    for b in blocks:
+        key = " ".join(b.lower().split())[:160]
+        if key in seen:
             continue
-        if any(bad in lower for bad in ["cookie", "subscribe", "terms", "privacy", "advertisement", "careers"]):
-            continue
-        texts.append(text)
-    return "\n\n".join(texts)
+        seen.add(key)
+        out.append(b)
+
+    return "\n\n".join(out)
+
+
+def looks_like_boilerplate(text: str, min_prose_chars: int = 500) -> bool:
+    """
+    True when extracted text is mostly navigation/labels rather than content.
+
+    A JS-rendered page often returns a large amount of *chrome* through a plain
+    HTTP fetch — one measured page yielded 16,225 characters that were almost
+    entirely menu items. Judging fetch success by length alone let that count as
+    a win, so the fetcher never escalated to the renderer that would have
+    returned the real data. Prose lines (12+ words) are the signal that a page
+    actually said something.
+    """
+    if not text or not text.strip():
+        return True
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    if not lines:
+        return True
+    prose_chars = sum(len(l) for l in lines if len(l.split()) >= 12)
+    # A data table is legitimate content even without prose sentences.
+    table_rows = sum(1 for l in lines if l.count("|") >= 2)
+    if table_rows >= 3:
+        return False
+    return prose_chars < min_prose_chars
 
 # -------------------------
 # Embedding helpers
@@ -405,6 +585,232 @@ def cosine_sim(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     b_unit = b / b_norms
     return np.dot(a_unit, b_unit.T)
 
+def _run_async(coro):
+    """Run a coroutine from sync code, tolerating an already-running loop."""
+    try:
+        return asyncio.run(coro)
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(loop)
+            return loop.run_until_complete(coro)
+        finally:
+            try:
+                loop.close()
+            except Exception:
+                pass
+
+
+async def _fetch_many_fast_async(urls: List[str], timeout: int) -> List[Tuple[str, str]]:
+    """Strictly-bounded httpx pass for every URL, concurrently. No ScrapingBee."""
+    async def one(u: str) -> Tuple[str, str]:
+        try:
+            return await asyncio.wait_for(
+                fetch_page_fast_async(u, allow_scrapingbee=False, timeout=timeout),
+                timeout=timeout + 1,
+            )
+        except Exception as e:
+            logging.debug(f"fast fetch failed for {u}: {e}")
+            return u, ""
+    return list(await asyncio.gather(*[one(u) for u in urls]))
+
+
+async def _fetch_many_playwright_async(urls: List[str], timeout: int) -> List[Tuple[str, str]]:
+    """
+    Playwright for every URL using ONE shared browser.
+
+    The old path called fetch_page_robust_sync per URL, and each call launched
+    and tore down its own Chromium instance — the dominant cost in a slow query
+    (32s for five pages). One browser with a context per page is far cheaper.
+    """
+    results: List[Tuple[str, str]] = []
+    try:
+        async with async_playwright() as p:
+            # --disable-http2: some sites (nseindia.com) fail every navigation
+            # with net::ERR_HTTP2_PROTOCOL_ERROR against Chromium's HTTP/2 stack
+            # while serving HTTP/1.1 fine.
+            # --disable-blink-features=AutomationControlled hides the most
+            # obvious automation flag at negligible cost.
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-http2",
+                      "--disable-blink-features=AutomationControlled"],
+            )
+            try:
+                async def one(u: str) -> Tuple[str, str]:
+                    ctx = page = None
+                    try:
+                        ctx = await browser.new_context(
+                            user_agent=HEADERS["User-Agent"],
+                            viewport={"width": 1440, "height": 900},
+                            locale="en-US",
+                            extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+                        )
+                        page = await ctx.new_page()
+
+                        async def route_cb(route, request):
+                            # Block heavy assets but NOT scripts: these pages are
+                            # here precisely because they need JS to render.
+                            if request.resource_type in ("image", "stylesheet", "media", "font", "manifest"):
+                                await route.abort()
+                            else:
+                                await route.continue_()
+
+                        await page.route("**/*", route_cb)
+                        await page.goto(u, wait_until="domcontentloaded", timeout=timeout * 1000)
+                        # Wait for a content element, then a brief settle for
+                        # client-rendered tables. Deliberately NOT "networkidle":
+                        # measured a 30s timeout and a 101s hang on sites that
+                        # keep connections open, for no extra content.
+                        try:
+                            await page.wait_for_selector("table, main, article, p, h1, h2",
+                                                         timeout=6000)
+                        except Exception:
+                            pass
+                        await page.wait_for_timeout(1200)
+                        html = await page.content()
+                        return u, (clean_html(html) if html else "")
+                    except Exception as e:
+                        logging.debug(f"playwright fetch failed for {u}: {e}")
+                        return u, ""
+                    finally:
+                        for closer in (page, ctx):
+                            try:
+                                if closer:
+                                    await closer.close()
+                            except Exception:
+                                pass
+
+                results = list(await asyncio.gather(*[one(u) for u in urls]))
+            finally:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+    except Exception as e:
+        logging.warning(f"Playwright batch failed: {e}")
+    return results
+
+
+def _fetch_many_scrapingbee(urls: List[str], timeout: int) -> List[Tuple[str, str]]:
+    """
+    ScrapingBee for several URLs, with a hard wall-clock bound.
+
+    ScrapingBee is a blocking `requests` call, so it runs in threads. Threads
+    cannot be cancelled, and a normal `with ThreadPoolExecutor(...)` block waits
+    for every worker on exit — which is how a nominal 12s bound previously took
+    21s. `wait(timeout=...)` collects whatever finished and
+    `shutdown(wait=False, cancel_futures=True)` abandons the stragglers instead
+    of blocking on them.
+    """
+    key = getattr(config, "SCRAPINGBEE_API_KEY", None) or os.getenv("SCRAPINGBEE_API_KEY")
+    if not key or not urls:
+        return []
+
+    def _one(u: str) -> Tuple[str, str]:
+        try:
+            html = fetch_via_scrapingbee_sync(u, api_key=key, render_js=True, timeout=timeout)
+            return u, (clean_html(html) if html else "")
+        except Exception as e:
+            logging.debug(f"scrapingbee failed for {u}: {e}")
+            return u, ""
+
+    out: List[Tuple[str, str]] = []
+    ex = ThreadPoolExecutor(max_workers=min(5, len(urls)))
+    try:
+        futures = [ex.submit(_one, u) for u in urls]
+        done, not_done = futures_wait(futures, timeout=timeout)
+        for f in done:
+            try:
+                u, t = f.result()
+                if t and t.strip():
+                    out.append((u, t))
+            except Exception:
+                pass
+        for f in not_done:
+            f.cancel()
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    return out
+
+
+def fetch_pages_parallel(urls: List[str], max_workers: int = 5, timeout: int = 25,
+                         min_pages: int = 2,
+                         report: Optional[dict] = None) -> List[Tuple[str, str]]:
+    """
+    Fetch URLs concurrently, cheapest method first, stopping as soon as we have
+    enough usable pages.
+
+      1. httpx for everything at once — a few seconds, handles static sites.
+      2. ScrapingBee for the failures — renders JS and gets past bot protection,
+         which plain httpx cannot (most finance/market pages need this).
+      3. Playwright for whatever still failed — one shared browser.
+
+    Tiers 2 and 3 run only while we are still short of `min_pages`. Launching a
+    browser to rescue an empty result set is worth it; doing so to add a fifth
+    source when four already answered the question is not. This ordering is the
+    single biggest latency lever in the live web path.
+    """
+    if not urls:
+        return []
+
+    t0 = time.time()
+    ok: List[Tuple[str, str]] = []
+    # url -> "ok" | "failed" | "skipped". "skipped" means we stopped escalating
+    # because we already had enough pages, NOT that the domain is unreachable —
+    # callers learning source quality must not treat the two the same.
+    outcome = {u: "failed" for u in urls}
+
+    def _usable(text: str) -> bool:
+        """
+        A fetch counts as successful only if it returned real content.
+
+        A JS-rendered page frequently returns a large block of navigation text
+        over plain HTTP. Treating that as a win (it is long!) stopped the
+        escalation to ScrapingBee/Playwright that would have rendered the actual
+        data, and the nav items then surfaced in answers as if they were facts.
+        """
+        return bool(text and text.strip()) and not looks_like_boilerplate(text)
+
+    fast = _run_async(_fetch_many_fast_async(urls, timeout=min(timeout, 8)))
+    ok += [(u, t) for u, t in fast if _usable(t)]
+    failed = [u for u, t in fast if not _usable(t)]
+    rejected = sum(1 for u, t in fast if t and t.strip() and not _usable(t))
+    logging.info(f"[FETCH] httpx: {len(ok)}/{len(urls)} usable in {time.time() - t0:.1f}s"
+                 + (f" ({rejected} rejected as boilerplate)" if rejected else ""))
+
+    if failed and len(ok) < min_pages:
+        t1 = time.time()
+        sb = [(u, t) for u, t in _fetch_many_scrapingbee(failed, timeout=min(timeout, 15))
+              if _usable(t)]
+        got = {u for u, _ in sb}
+        ok += sb
+        failed = [u for u in failed if u not in got]
+        if sb or failed:
+            logging.info(f"[FETCH] scrapingbee: +{len(sb)} in {time.time() - t1:.1f}s "
+                         f"({len(ok)} usable, {len(failed)} still failing)")
+
+    if failed and len(ok) < min_pages:
+        t2 = time.time()
+        slow = _run_async(_fetch_many_playwright_async(failed, timeout=min(timeout, 20)))
+        got = [(u, t) for u, t in slow if _usable(t)]
+        ok += got
+        logging.info(f"[FETCH] playwright: +{len(got)} in {time.time() - t2:.1f}s")
+    elif failed:
+        # Not retried, so nothing was learned about these domains.
+        logging.info(f"[FETCH] {len(ok)} pages already usable; not escalating {len(failed)} failure(s)")
+        for u in failed:
+            outcome[u] = "skipped"
+
+    for u, _ in ok:
+        outcome[u] = "ok"
+    if report is not None:
+        report.update(outcome)
+
+    logging.info(f"[FETCH] {len(ok)} page(s) in {time.time() - t0:.1f}s total")
+    return ok
+
+
 # -------------------------
 # Lexical / hybrid scoring
 # -------------------------
@@ -438,51 +844,6 @@ def _lexical_score(query: str, texts: List[str]) -> np.ndarray:
                 denom = max(1, len(q_tokens.union(toks)))
                 scores.append(len(inter) / denom)
         return np.array(scores, dtype=float)
-
-def hybrid_snippet_score(query: str, query_emb: np.ndarray, snippets: List[str]) -> List[tuple]:
-    if not snippets:
-        return []
-    try:
-        emb_snips = embed_texts(snippets)
-        sem_sims = cosine_sim(query_emb, emb_snips).reshape(-1)
-    except Exception:
-        sem_sims = np.zeros(len(snippets))
-
-    try:
-        vectorizer = TfidfVectorizer(stop_words="english")
-        tfidf = vectorizer.fit_transform([query] + snippets)
-        lex_sims = (tfidf[0] @ tfidf[1:].T).toarray().reshape(-1)
-    except Exception:
-        lex_sims = np.zeros(len(snippets))
-
-    quality_scores = []
-    for snip in snippets:
-        length_score = min(len(snip) / 200, 1.0)
-        garbage_penalty = 1.0
-        if len(re.findall(r"http|www|\.com", snip.lower())) > 0:
-            garbage_penalty *= 0.5
-        if len(re.findall(r"\d", snip)) > len(snip) * 0.3:
-            garbage_penalty *= 0.7
-        quality_scores.append(length_score * garbage_penalty)
-    quality_scores = np.array(quality_scores)
-
-    def norm(x):
-        if len(x) == 0:
-            return x
-        mn, mx = np.min(x), np.max(x)
-        if mx - mn < 1e-8:
-            return np.zeros_like(x)
-        return (x - mn) / (mx - mn)
-
-    sem_norm = norm(sem_sims)
-    lex_norm = norm(lex_sims)
-    qual_norm = norm(quality_scores)
-    final_scores = (0.55 * sem_norm) + (0.30 * lex_norm) + (0.15 * qual_norm)
-
-    ranking = list(enumerate(final_scores))
-    ranking.sort(key=lambda x: x[1], reverse=True)
-    return ranking
-
 # -------------------------
 # Intent parsing (spaCy + LLM)
 # -------------------------
@@ -560,52 +921,162 @@ def universal_intent_parse_llm(query: str, convo_history=None) -> Optional[dict]
     if convo_history:
         history_str = "\n".join(convo_history[-5:])
 
-    system_prompt = """
-You are an advanced semantic intent extraction engine.
-You MUST output ONLY a JSON object with the shape:
-{
-  "entity": str | null,
-  "attribute": str | null,
-  "intent_type": one of [...],
-  "topic": str | null,
-  "requires_realtime": bool,
-  "requires_web_search": bool
-}
-(Only output the JSON)
-"""
+    # The enum below used to be a literal "[...]" placeholder, which meant the
+    # model was never told which labels were valid and invented its own on every
+    # call. Because rag_core routes on exact string matches, that made routing
+    # effectively random. Keep this list in sync with INTENT_TYPES.
+    system_prompt = (
+        "You are a precise query-understanding engine for a retrieval system.\n"
+        "Return ONLY a JSON object, no prose, with exactly these keys:\n"
+        "{\n"
+        '  "entity": string | null,          // the single main subject, resolved against the conversation\n'
+        '  "attribute": string | null,       // the specific property asked for, else null\n'
+        '  "intent_type": string,            // MUST be exactly one of the values listed below\n'
+        '  "topic": string | null,           // short search-friendly topic phrase\n'
+        '  "requires_realtime": boolean,     // true if the answer changes day to day\n'
+        '  "search_query": string            // the best Google query to answer this\n'
+        "}\n\n"
+        "intent_type MUST be exactly one of:\n"
+        '  "attribute_lookup"  - one specific fact about one named entity (age, CEO, spouse, price, founded)\n'
+        '  "fact_lookup"       - a short standalone fact not tied to one named entity\n'
+        '  "definition"        - "what is X" / "explain X"\n'
+        '  "comparison"        - "X vs Y" / "which is better"\n'
+        '  "recommendation"    - "best X" / "which should I choose"\n'
+        '  "news_query"        - recent events, "latest", "today", "this year"\n'
+        '  "how_to"            - procedural instructions the USER will follow\n'
+        '  "task_request"      - the user wants something PRODUCED for them: write, draft,\n'
+        '                        create, plan or design an email, campaign, strategy, post\n'
+        '  "open_question"     - anything else\n\n'
+        "Rules:\n"
+        "- Resolve pronouns (he/she/it/they) using the recent conversation.\n"
+        "- attribute is non-null ONLY for attribute_lookup.\n"
+        "- search_query must be a standalone query that works with no conversation context.\n"
+    )
 
-    user_prompt = f"User question:\n\"\"\"{query}\"\"\"\n\nRecent conversation:\n\"\"\"{history_str}\"\"\""
+    user_prompt = (
+        f'User question:\n"""{query}"""\n\n'
+        f'Recent conversation:\n"""{history_str}"""'
+    )
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
 
     try:
-        completion = llm_client.chat.completions.create(
-            model=LLM_MODEL_NAME,
-            messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-            temperature=0.0,
-            max_tokens=300,
-        )
-        text = completion.choices[0].message.content.strip()
+        # Prefer native JSON mode; fall back for providers/models without it.
+        try:
+            completion = llm_client.chat.completions.create(
+                model=LLM_MODEL_NAME,
+                messages=messages,
+                temperature=0.0,
+                max_tokens=300,
+                response_format={"type": "json_object"},
+            )
+        except Exception as e:
+            logging.debug(f"JSON mode unavailable for intent parse ({e}); retrying without it.")
+            completion = llm_client.chat.completions.create(
+                model=LLM_MODEL_NAME,
+                messages=messages,
+                temperature=0.0,
+                max_tokens=300,
+            )
+
+        text = (completion.choices[0].message.content or "").strip()
         parsed = _safe_extract_json(text)
         if not parsed:
             return None
+
+        parsed["intent_type"] = normalize_intent(parsed.get("intent_type"))
+        # attribute is only meaningful for attribute_lookup
+        if parsed["intent_type"] != "attribute_lookup":
+            parsed["attribute"] = None
         return parsed
     except Exception as e:
         logging.warning(f"Universal intent LLM parse failed: {e}")
         return None
 
-def detect_intent_dynamic(query: str, convo_history: Optional[List[str]] = None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+_SUPERLATIVE_RE = re.compile(
+    r"(best|top|highest|greatest|worst|lowest|cheapest|fastest|most|leading|"
+    r"recommend|which .{0,30}(should|is better|are better))", re.IGNORECASE)
+
+
+def _looks_superlative(query: str) -> bool:
+    """'best X', 'top X', 'which should I' — an open ranking, not a single fact."""
+    return bool(_SUPERLATIVE_RE.search(query or ""))
+
+
+def detect_intent_full(query: str, convo_history: Optional[List[str]] = None) -> dict:
+    """
+    Full intent record. Always returns a dict with a valid canonical intent_type
+    and a usable search_query, even when spaCy and the LLM are both unavailable.
+    """
     spa_ent, spa_attr, spa_intent, spa_conf = parse_query_with_spacy_safe(query)
     parsed = universal_intent_parse_llm(query, convo_history=convo_history)
+
     if parsed:
-        ent = parsed.get("entity") or spa_ent
-        attr = parsed.get("attribute") or spa_attr
-        intent_type = parsed.get("intent_type") or spa_intent or "open_question"
-        logging.debug(f"Universal intent parsed: {parsed}")
-        return ent, attr, intent_type
-    if spa_conf >= 0.6 and spa_intent:
-        logging.debug(f"spaCy-only intent (conf={spa_conf:.2f})")
-        return spa_ent, spa_attr, spa_intent
-    logging.debug("Defaulting to open_question")
-    return spa_ent, spa_attr, "open_question"
+        intent_type = normalize_intent(parsed.get("intent_type"))
+        entity = parsed.get("entity") or spa_ent
+        attribute = clean_attribute(parsed.get("attribute"))
+        if intent_type == "attribute_lookup" and not attribute:
+            attribute = clean_attribute(spa_attr)
+
+        # A request to PRODUCE something is never a lookup. Seen live: "help me
+        # create an online digital campaign for NAT B" was classified
+        # attribute_lookup, whose shape caps the answer at two sentences — so a
+        # campaign brief came back as two lines of generic marketing advice.
+        if looks_like_task_request(query) and intent_type in (
+                "attribute_lookup", "fact_lookup", "open_question", "definition"):
+            logging.debug(f"{intent_type} overridden to task_request")
+            intent_type, attribute = "task_request", None
+
+        # An "attribute lookup" with no real attribute is not one. Seen live:
+        # "which is best mutual funds ... in July 2026" came back as
+        # attribute_lookup with attribute="which", which capped the answer at two
+        # sentences and skipped the web entirely.
+        if intent_type == "attribute_lookup" and not attribute:
+            intent_type = "recommendation" if _looks_superlative(query) else "open_question"
+            logging.debug(f"attribute_lookup without a real attribute -> {intent_type}")
+
+        # The model's own realtime flag is unreliable; a deterministic check on
+        # the query text overrides it upward (never downward).
+        realtime = bool(parsed.get("requires_realtime")) or is_time_sensitive(query)
+
+        search_query = parsed.get("search_query") or parsed.get("topic") or query
+        result = {
+            "entity": entity,
+            "attribute": attribute,
+            "intent_type": intent_type,
+            "topic": parsed.get("topic"),
+            "requires_realtime": realtime,
+            "search_query": search_query if isinstance(search_query, str) and search_query.strip() else query,
+        }
+        logging.debug(f"Intent (LLM): {result}")
+        return result
+
+    # LLM unavailable or unparseable -> fall back to spaCy, then to a safe default.
+    intent_type = normalize_intent(spa_intent) if (spa_conf >= 0.6 and spa_intent) else "open_question"
+    if looks_like_task_request(query):
+        intent_type = "task_request"
+    attribute = clean_attribute(spa_attr) if intent_type == "attribute_lookup" else None
+    if intent_type == "attribute_lookup" and not attribute:
+        intent_type = "recommendation" if _looks_superlative(query) else "open_question"
+    result = {
+        "entity": spa_ent,
+        "attribute": attribute,
+        "intent_type": intent_type,
+        "topic": None,
+        "requires_realtime": is_time_sensitive(query),
+        "search_query": query,
+    }
+    logging.debug(f"Intent (fallback, spacy_conf={spa_conf:.2f}): {result}")
+    return result
+
+
+def detect_intent_dynamic(query: str, convo_history: Optional[List[str]] = None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Backwards-compatible 3-tuple wrapper around detect_intent_full."""
+    r = detect_intent_full(query, convo_history=convo_history)
+    return r["entity"], r["attribute"], r["intent_type"]
 
 # -------------------------
 # convenience exports
@@ -614,8 +1085,13 @@ __all__ = [
     "google_search_sync", "google_search_async",
     "fetch_via_scrapingbee_sync",
     "fetch_page_fast_async", "fetch_page_robust_async", "fetch_page_robust_sync",
-    "fetch_page_sync", "fetch_page",
-    "clean_html", "embed_texts", "embed_query_text", "cosine_sim",
-    "hybrid_snippet_score", "_lexical_score",
-    "parse_query_with_spacy_safe", "detect_intent_dynamic", "universal_intent_parse_llm",
+    "fetch_page_sync", "fetch_page", "fetch_pages_parallel",
+    "clean_html", "looks_like_boilerplate", "embed_texts", "embed_query_text", "cosine_sim",
+    "distance_to_similarity", "normalize_scores",
+    "_lexical_score",
+    "parse_query_with_spacy_safe", "universal_intent_parse_llm",
+    "detect_intent_dynamic", "detect_intent_full", "normalize_intent",
+    "clean_attribute", "is_time_sensitive", "detect_country",
+    "looks_like_task_request", "INTENT_TYPES",
+    "HEADERS", "_indexed_urls",
 ]

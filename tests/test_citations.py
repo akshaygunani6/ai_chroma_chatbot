@@ -1,0 +1,210 @@
+"""
+Tests for the streamed citation sanitizer in rag_core.
+
+`_sanitize_citations` is pure and has no model dependencies, but it lives in
+rag_core, which imports factory (and therefore torch + chromadb). The functions
+are extracted by AST so these tests stay fast and dependency-free.
+"""
+import ast
+import logging
+
+import pytest
+
+logging.disable(logging.CRITICAL)
+
+_WANTED = {"_sanitize_citations", "_url_key", "_URL_RE", "_domain_of",
+           "_BRACKET_OPEN", "_BRACKET_CLOSE", "_MAX_BRACKET_SPAN",
+           # _sanitize_citations normalizes each chunk before parsing brackets.
+           "normalize_text", "_UNICODE_FIXES", "_UNICODE_RE"}
+
+
+def _load():
+    import re as _re
+    import typing as _t
+    from urllib.parse import urlparse as _urlparse
+    tree = ast.parse(open("rag_core.py", encoding="utf-8").read())
+    ns = {"logging": logging, "re": _re, "urlparse": _urlparse,
+          "Generator": _t.Generator, "Optional": _t.Optional, "List": _t.List}
+    for node in tree.body:
+        name = getattr(node, "name", None)
+        if isinstance(node, ast.Assign):
+            tgt = node.targets[0]
+            name = getattr(tgt, "id", None)
+        if name in _WANTED:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "<rag_core>", "exec"), ns)
+    return ns["_sanitize_citations"], ns["_url_key"]
+
+
+sanitize, url_key = _load()
+
+
+def run(chunks, allowed=None):
+    """Feed chunks through the sanitizer and return the joined result."""
+    return "".join(sanitize(iter(chunks), allowed_urls=allowed))
+
+
+# ---------------------------------------------------------------
+# placeholders get dropped
+# ---------------------------------------------------------------
+@pytest.mark.parametrize("placeholder", [
+    "[source]", "【source】", "[1]", "[citation needed]", "[link]", "[ref]",
+])
+def test_placeholder_citations_are_removed(placeholder):
+    assert run([f"Vivek Dhawan is the CEO. {placeholder}"]) == "Vivek Dhawan is the CEO. "
+
+
+def test_regression_cjk_source_placeholder():
+    """The exact output seen from gpt-oss-120b on a live query."""
+    assert run(["Vivek Dhawan is the CEO of Mega We Care. 【source】"]) == \
+        "Vivek Dhawan is the CEO of Mega We Care. "
+
+
+# ---------------------------------------------------------------
+# real citations survive, rewritten as compact links
+# ---------------------------------------------------------------
+@pytest.mark.parametrize("url,domain", [
+    ("https://example.com/page", "example.com"),
+    ("http://example.com", "example.com"),
+    ("www.example.com", "example.com"),
+    ("https://ph.linkedin.com/company/mega", "ph.linkedin.com"),
+])
+def test_real_citations_become_domain_links(url, domain):
+    got = run([f"The CEO is X. [{url}]"])
+    assert f"[{domain}]" in got, "citation should show the domain"
+    assert url in got, "the underlying URL must still be there"
+    assert got.startswith("The CEO is X.")
+
+
+def test_citation_is_a_markdown_link():
+    got = run(["Fact. [https://example.com/p]"])
+    assert got == "Fact.  ([example.com](https://example.com/p))"
+
+
+def test_bare_domain_gets_an_https_href():
+    got = run(["Fact. [www.example.com]"])
+    assert "(https://www.example.com)" in got
+
+
+def test_mixed_real_and_placeholder():
+    got = run(["A [https://a.com] and B [source] and C [https://c.com]"])
+    assert "[a.com](https://a.com)" in got
+    assert "[c.com](https://c.com)" in got
+    assert "[source]" not in got
+
+
+# ---------------------------------------------------------------
+# repetition (regression: 12 bullets, same URL on every one)
+# ---------------------------------------------------------------
+URL = "https://www.healthline.com/nutrition/26-muscle-building-foods"
+
+
+def test_same_source_on_every_bullet_is_cited_once():
+    chunks = [f"- Item {i} — {i}g protein 【{URL}】\n" for i in range(12)]
+    got = run(chunks)
+    assert got.count("healthline.com](") == 1, "a repeated source should be cited once"
+    for i in range(12):
+        assert f"Item {i}" in got, "list content must survive"
+
+
+def test_source_can_be_recited_after_a_different_one():
+    got = run([f"A [{URL}] B [https://other.com/x] C [{URL}]"])
+    assert got.count("healthline.com](") == 2
+    assert got.count("other.com](") == 1
+
+
+def test_consecutive_duplicates_collapse_but_content_is_kept():
+    got = run([f"First [{URL}] second [{URL}] third [{URL}]"])
+    assert got.count("healthline.com](") == 1
+    assert "First" in got and "second" in got and "third" in got
+
+
+# ---------------------------------------------------------------
+# streaming behaviour
+# ---------------------------------------------------------------
+def test_bracket_split_across_chunks_is_still_dropped():
+    assert run(["The CEO is X. [sou", "rce] Done."]) == "The CEO is X.  Done."
+
+
+def test_url_split_across_chunks_is_still_kept():
+    got = run(["See [https://ex", "ample.com/p] now"])
+    assert "[example.com](https://example.com/p)" in got
+
+
+def test_character_by_character_stream():
+    got = run(list("X is Y. [source] Z [https://a.com]"))
+    assert "[source]" not in got
+    assert "[a.com](https://a.com)" in got
+    assert got.startswith("X is Y.")
+
+
+def test_unclosed_bracket_is_flushed_not_swallowed():
+    assert run(["Answer continues [unterminated"]) == "Answer continues [unterminated"
+
+
+def test_very_long_bracket_span_is_emitted_verbatim():
+    long_inner = "x" * 250
+    assert long_inner in run([f"start [{long_inner}] end"])
+
+
+def test_empty_and_none_chunks_are_ignored():
+    assert run(["a", "", "b"]) == "ab"
+
+
+def test_plain_text_is_unchanged():
+    text = "No brackets here at all, just prose.\n\nWith a newline."
+    assert run([text]) == text
+
+
+# ---------------------------------------------------------------
+# fabricated-citation rejection (allowed_urls given)
+# ---------------------------------------------------------------
+SOURCES = ["https://www.facebook.com/MegaWeCareGlobal/"]
+
+
+def test_regression_fabricated_url_is_dropped():
+    """
+    Seen live: the model cited megawecare.com while the only retrieved source
+    was a facebook.com page.
+    """
+    got = run(["The CEO is Vivek Dhawan【https://www.megawecare.com/】"], allowed=SOURCES)
+    assert got == "The CEO is Vivek Dhawan"
+
+
+def test_citation_matching_a_retrieved_source_is_kept():
+    got = run(["The CEO is X [https://www.facebook.com/MegaWeCareGlobal/]"], allowed=SOURCES)
+    assert "facebook.com](" in got
+
+
+@pytest.mark.parametrize("variant", [
+    "https://facebook.com/MegaWeCareGlobal",
+    "http://www.facebook.com/MegaWeCareGlobal/",
+    "https://WWW.FACEBOOK.COM/megawecareglobal/",
+])
+def test_url_matching_tolerates_scheme_www_slash_and_case(variant):
+    got = run([f"X [{variant}]"], allowed=SOURCES)
+    assert "facebook.com](" in got, "an equivalent form of a real source must be kept"
+
+
+def test_without_allowed_list_any_url_is_kept():
+    got = run(["X [https://anything.example.com]"])
+    assert "anything.example.com](" in got
+
+
+def test_placeholder_still_dropped_when_allowed_list_present():
+    assert run(["X [source]"], allowed=SOURCES) == "X "
+
+
+# ---------------------------------------------------------------
+# _url_key / _domain_of
+# ---------------------------------------------------------------
+@pytest.mark.parametrize("a,b", [
+    ("https://example.com/p", "http://example.com/p"),
+    ("https://www.example.com/p", "https://example.com/p"),
+    ("https://example.com/p/", "https://example.com/p"),
+])
+def test_url_key_normalizes_equivalent_urls(a, b):
+    assert url_key(a) == url_key(b)
+
+
+def test_url_key_distinguishes_different_pages():
+    assert url_key("https://example.com/a") != url_key("https://example.com/b")

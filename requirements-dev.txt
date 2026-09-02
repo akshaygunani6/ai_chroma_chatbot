@@ -1,0 +1,7 @@
+# Development-only dependencies.
+#   pip install -r requirements.txt -r requirements-dev.txt
+#
+# Kept separate from requirements.txt so a production/client install does not
+# pull in test tooling.
+
+pytest>=8.0,<9.0

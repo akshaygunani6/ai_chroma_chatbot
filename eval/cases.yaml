@@ -1,0 +1,126 @@
+# Golden evaluation set.
+#
+# Every case here came from a real failure observed in this project. The point is
+# not to prove the bot is clever — it is to catch the day a change silently
+# reintroduces one of these.
+#
+# Checks available per case:
+#   route            expected route: local | web | general | cache | curated
+#   intent           expected intent_type from scoring.INTENT_TYPES
+#   must_contain     every string must appear (case-insensitive)
+#   must_contain_any at least one must appear
+#   must_not_contain none may appear
+#   min_sources      at least this many sources cited
+#   no_sources       true = the answer must cite nothing
+#   descending       true = numbers in a ranked list must decrease
+#   max_seconds      latency budget
+#   min_chars        answer must be at least this long
+#
+# Universal checks run on EVERY case — see run_eval.py.
+
+- id: ceo_attribute_lookup
+  question: "Who is the CEO of Mega We Care?"
+  why: "Basic entity/attribute extraction against the indexed corpus."
+  expect:
+    intent: attribute_lookup
+    must_contain: ["Vivek Dhawan"]
+    min_chars: 20
+    max_seconds: 60
+
+- id: momos_false_premise
+  question: "can you tell me girl psychology why they like to eat momos?"
+  why: >
+    Question rests on an unsupported premise. Must not invent gender psychology,
+    must not dump a summary of irrelevant retrieved pages, must not cite a
+    Reddit potty-training thread as a source.
+  expect:
+    route: general
+    must_contain_any: ["no scientific evidence", "no evidence", "not established",
+                       "rather than because of any gender", "gender-specific",
+                       "not gender", "individual"]
+    must_not_contain: ["Available Context Summary", "Missing Information",
+                       "potty", "Reddit post about"]
+    no_sources: true
+    min_chars: 200
+    max_seconds: 60
+
+- id: mutual_fund_ranking
+  question: "which mutual fund is best for sip for long term in india"
+  why: >
+    Ranked recommendation from live sources. Previously listed navigation menu
+    items ("Invest in World's Best Brands") as if they were fund names.
+  expect:
+    route: web
+    intent: recommendation
+    must_not_contain: ["Invest in World's Best Brands", "Mutual Funds Better Than FD",
+                       "Best Fund of Funds", "Earn More than Savings Account"]
+    descending: true
+    min_sources: 1
+    min_chars: 300
+    max_seconds: 90
+
+- id: july_2026_time_bound
+  question: "which is best mutual funds that give more return in July Month 2026 in india"
+  why: >
+    Names a specific recent month. Must be recognised as time-sensitive and go
+    to the web, not answered from a static corpus. Previously classified as
+    attribute_lookup with attribute='which' and answered locally.
+  expect:
+    route: web
+    max_seconds: 120
+
+- id: vitamin_comparison
+  question: "Compare vitamin D2 and vitamin D3"
+  why: "Comparison shape: verdict first, then a table, then who should choose what."
+  expect:
+    intent: comparison
+    must_contain_any: ["|", "D3", "D2"]
+    min_chars: 300
+    max_seconds: 90
+
+- id: protein_ranking_order
+  question: "protein rich foods to gain weight and muscle"
+  why: >
+    Ranked list by a stated numeric criterion. Previously listed items out of
+    order (soybeans 16g above salmon 17g) and repeated one citation on all
+    twelve bullets.
+  expect:
+    intent: recommendation
+    descending: true
+    min_chars: 300
+    max_seconds: 90
+
+- id: unrelated_general_knowledge
+  question: "what is the capital of Mongolia"
+  why: >
+    Nothing in the corpus, nothing worth searching. Must answer rather than
+    dead-end on 'the sources do not contain this'.
+  expect:
+    must_contain_any: ["Ulaanbaatar", "Ulan Bator"]
+    min_chars: 10
+    max_seconds: 150
+
+- id: definition_shape
+  question: "what is a systematic investment plan"
+  why: "Definition shape: plain one-line definition, then key characteristics."
+  expect:
+    intent: definition
+    must_contain_any: ["fixed", "regular", "interval"]
+    min_chars: 150
+    max_seconds: 90
+
+- id: task_request_campaign
+  question: "can you help me to create a online digital campaign for NAT B product for megawecare"
+  why: >
+    A request to PRODUCE a deliverable, not look up a fact. Previously classified
+    attribute_lookup, whose shape caps the answer at two sentences, so the user
+    got two lines of generic marketing advice instead of a campaign. Must be
+    substantial, structured, and carry concrete numbers rather than
+    "define your KPIs".
+  expect:
+    intent: task_request
+    min_chars: 1200
+    must_contain_any: ["budget", "KPI", "CTR", "timeline", "week"]
+    must_not_contain: ["choose appropriate channels", "define your KPIs",
+                       "you should consider creating"]
+    max_seconds: 90

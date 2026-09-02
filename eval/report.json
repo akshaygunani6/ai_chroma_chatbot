@@ -1,0 +1,112 @@
+[
+  {
+    "id": "ceo_attribute_lookup",
+    "question": "Who is the CEO of Mega We Care?",
+    "ok": true,
+    "failures": [],
+    "elapsed": 33.0,
+    "route": "local",
+    "intent": "attribute_lookup",
+    "sources": 8,
+    "chars": 127,
+    "answer": "**Mr. Vivek Dhawan** is the CEO of Mega We Care ([linkedin.com](https://www.linkedin.com/company/mega-lifesciences-pty.-ltd.))."
+  },
+  {
+    "id": "momos_false_premise",
+    "question": "can you tell me girl psychology why they like to eat momos?",
+    "ok": true,
+    "failures": [],
+    "elapsed": 29.2,
+    "route": "general",
+    "intent": "open_question",
+    "sources": 0,
+    "chars": 1404,
+    "answer": "No relevant sources were found, so this is general knowledge rather than sourced information.  \nThere is no scientific evidence that a specific gender universally prefers momos; food preferences are s"
+  },
+  {
+    "id": "mutual_fund_ranking",
+    "question": "which mutual fund is best for sip for long term in india",
+    "ok": true,
+    "failures": [],
+    "elapsed": 14.9,
+    "route": "web",
+    "intent": "recommendation",
+    "sources": 4,
+    "chars": 767,
+    "answer": "**Criterion: 5-year annualised return (higher is better)**  \n\n1. **SBI Contra Fund-Growth** \u2014 **15.46%** 5-year return; large-cap equity focus, low expense ratio **1.61%**, AUM **\u20b947,361.68 Crs**.  \n\n"
+  },
+  {
+    "id": "july_2026_time_bound",
+    "question": "which is best mutual funds that give more return in July Month 2026 in india",
+    "ok": true,
+    "failures": [],
+    "elapsed": 73.3,
+    "route": "web",
+    "intent": "recommendation",
+    "sources": 5,
+    "chars": 490,
+    "answer": "The context does not provide any information on mutual-fund returns specifically for July 2026.\n\n**Sources:**\n- https://www.fundsindia.com/blog/monthly-market-insight/wealth-conversations-july-2026/34"
+  },
+  {
+    "id": "vitamin_comparison",
+    "question": "Compare vitamin D2 and vitamin D3",
+    "ok": true,
+    "failures": [],
+    "elapsed": 33.3,
+    "route": "local",
+    "intent": "comparison",
+    "sources": 5,
+    "chars": 682,
+    "answer": "**Vitamin D3 raises serum 25-hydroxyvitamin D more effectively than vitamin D2.**\n\n| Dimension | Vitamin D2 | Vitamin D3 |\n|-----------|------------|------------|\n| Overall increase in serum 25(OH)D |"
+  },
+  {
+    "id": "protein_ranking_order",
+    "question": "protein rich foods to gain weight and muscle",
+    "ok": false,
+    "failures": [
+      "ranked values not descending: [26.7, 20.0, 19.0, 18.0, 17.0, 70.0, 15.0]"
+    ],
+    "elapsed": 46.3,
+    "route": "web",
+    "intent": "recommendation",
+    "sources": 3,
+    "chars": 1296,
+    "answer": "**Ranking criterion: protein grams per typical serving**\n\n1. **Chicken breast** \u2014 **26.7 g** protein per 3-ounce (85-g) serving; very high protein density, but limited fat and calories.  \n2. **Tuna** "
+  },
+  {
+    "id": "unrelated_general_knowledge",
+    "question": "what is the capital of Mongolia",
+    "ok": true,
+    "failures": [],
+    "elapsed": 55.6,
+    "route": "local",
+    "intent": "attribute_lookup",
+    "sources": 8,
+    "chars": 39,
+    "answer": "The capital of Mongolia is Ulaanbaatar."
+  },
+  {
+    "id": "definition_shape",
+    "question": "what is a systematic investment plan",
+    "ok": true,
+    "failures": [],
+    "elapsed": 26.6,
+    "route": "local",
+    "intent": "definition",
+    "sources": 7,
+    "chars": 703,
+    "answer": "A Systematic Investment Plan (SIP) is a disciplined method of investing a fixed amount in mutual funds at regular intervals.\n\n- Allows starting with as little as **Rs. 500** and investing weekly, mont"
+  },
+  {
+    "id": "task_request_campaign",
+    "question": "can you help me to create a online digital campaign for NAT B product for megawecare",
+    "ok": true,
+    "failures": [],
+    "elapsed": 36.3,
+    "route": "general",
+    "intent": "task_request",
+    "sources": 0,
+    "chars": 3431,
+    "answer": "No relevant sources were found, so this is general knowledge rather than sourced information.\n\n**Objective:** Design an online digital campaign for the NAT B product targeting MegaWeCare\u2019s existing an"
+  }
+]

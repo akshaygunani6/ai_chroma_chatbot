@@ -1,35 +1,57 @@
-chromadb 
-newspaper3k 
-requests 
-google-api-python-client 
-groq 
-schedule
-streamlit
-python-dotenv
-lxml[html_clean]
-sentence-transformers
-openai
-beautifulsoup4 
-urllib3
-torch
-torchvision
-torchaudio
-streamlit-chat
-chroma-migrate
-selenium
-spacy
-langchain-openai
-playwright
-playwright install
-httpx
-redis
-types-redis
-langchain 
-langchain-community 
-langchain-text-splitters 
-langchain-core
-httpx[http2]
-networkx==3.2.1
-trafilatura
-rank_bm25
+# Runtime dependencies for the v2 pipeline
+# (config -> factory -> utils/cache_redis/knowledge_graph -> indexer/rag_core -> streamlit_app)
+#
+# After installing, two extra setup steps are required:
+#   python -m playwright install chromium
+#   python -m spacy download en_core_web_sm
+#
+# Bounds are compatible-release ranges rather than exact pins so this installs
+# cleanly today; generate a lockfile (pip freeze > requirements.lock.txt) from a
+# known-good environment before shipping to a client.
 
+# --- LLM / embeddings ---
+groq>=0.11,<1.0
+openai>=1.40,<2.0                  # only used when LLM_CONFIG/EMBEDDING_CONFIG provider == "openai"
+sentence-transformers>=3.0,<5.0
+torch>=2.2,<3.0
+
+# --- LangChain + vector store ---
+langchain>=0.3,<0.4
+langchain-core>=0.3,<0.4
+langchain-community>=0.3,<0.4
+langchain-text-splitters>=0.3,<0.4
+langchain-openai>=0.2,<0.3
+chromadb>=0.5,<0.6
+
+# --- Retrieval support ---
+numpy>=1.26,<3.0
+scikit-learn>=1.4,<2.0             # TF-IDF lexical scoring in utils._lexical_score
+networkx>=3.2,<4.0                 # knowledge_graph.py
+spacy>=3.7,<4.0
+
+# --- Scraping / search ---
+httpx[http2]>=0.27,<1.0
+requests>=2.31,<3.0
+beautifulsoup4>=4.12,<5.0
+lxml[html_clean]>=5.2,<7.0
+playwright>=1.44,<2.0
+
+# --- App / infra ---
+streamlit>=1.37,<2.0
+python-dotenv>=1.0,<2.0
+# redis is OPTIONAL. The cache runs on in-memory + SQLite by default, which needs
+# no service and is faster than managed Redis (0.001ms / 1.9ms vs ~50-200ms).
+# Install this and set REDIS_URL only when you run several app servers and want a
+# cache shared between them.
+# redis>=5.0,<7.0
+tqdm>=4.66,<5.0                    # used by indexer.py progress bars
+
+# Removed — not imported anywhere in the v2 pipeline:
+#   newspaper3k, selenium, schedule, rank_bm25, chroma-migrate, trafilatura,
+#   torchvision, torchaudio, urllib3, types-redis, google-api-python-client
+#   (Google CSE is called directly over httpx in utils.google_search_sync)
+# streamlit-chat is only needed by the legacy app.py / app_old.py UIs.
+#
+# The previous file also contained a bare line "playwright install", which is
+# not a package specifier and made `pip install -r requirements.txt` fail
+# outright. It is a post-install command — see the header above.

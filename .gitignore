@@ -207,3 +207,8 @@ marimo/_lsp/
 __marimo__/
 chroma_db_prod
 megachatbot
+# --- Project runtime artifacts ---
+chroma_db_prod/
+chroma_db/
+data/                    # knowledge_graph.gpickle
+indexing_queue.txt       # runtime work queue, not source

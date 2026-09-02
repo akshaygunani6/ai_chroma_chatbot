@@ -1,18 +1,17 @@
 # indexer.py
 """
-Offline Indexing Worker (Asyncio + Playwright Edition)
+Offline indexing worker.
 
-This script populates the vector database using a high-speed,
-robust, and parallel asynchronous scraping engine.
+Populates the Chroma vector store and the knowledge graph from Google results,
+using a hybrid fetch strategy: a fast httpx pass first, then Playwright only
+for pages whose static HTML looks like an empty JavaScript shell
+(see is_html_shell).
 
-UPDATED: Now uses a "Hybrid Fetching" strategy.
-1. Tries a fast 'httpx' scrape first.
-2. Analyzes HTML for "empty shell" markers.
-3. Only uses slow, robust 'Playwright' as a fallback.
+Run modes: --query, --file, --watch. See __main__ at the bottom.
 """
 import os
+import uuid
 import logging
-import concurrent.futures
 import time
 import argparse
 import asyncio
@@ -26,13 +25,19 @@ from playwright.async_api import async_playwright, Browser
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
 
+try:
+    from tqdm import tqdm
+except ImportError:  # progress bars are cosmetic; never fail indexing over them
+    def tqdm(iterable=None, **kwargs):
+        return iterable if iterable is not None else []
+
 # Import shared services from factory
-from factory import chroma, embeddings
+from factory import chroma
 # Import shared helpers from utils
 from utils import (
     clean_html, embed_texts, embed_query_text, cosine_sim,
     _indexed_urls, google_search_async, HEADERS,
-    fetch_page_fast_async  # <-- NEW: Import the "fast pass" fetcher
+    fetch_page_fast_async, distance_to_similarity,
 )
 # Import settings from config
 import config
@@ -44,7 +49,6 @@ from knowledge_graph import add_document_to_graph, persist_graph
 # -----------------------------------------------
 
 async def dynamic_google_search_async(query: str, max_results: int = 10) -> List[str]:
-    # (This function is correct and unchanged)
     if not config.GOOGLE_API_KEY or not config.CUSTOM_GOOGLE_CX:
         logging.info("Google API not configured; skipping web fetch")
         return []
@@ -82,7 +86,6 @@ async def fetch_page_robust_async(browser: Browser, url: str) -> Tuple[str, str]
         except Exception:
             pass
 
-# --- *** NEW: HYBRID FETCH LOGIC *** ---
 def is_html_shell(html: str) -> bool:
     """
     Uses heuristics to detect if HTML is just an empty
@@ -113,31 +116,45 @@ def is_html_shell(html: str) -> bool:
 
 async def hybrid_fetch_page_async(browser: Browser, url: str) -> Tuple[str, str]:
     """
-    Implements the "static-first, dynamic-only-if-needed" strategy.
-    """
-    # 1. Fast Pass: Try with httpx first
-    url, fast_html = await fetch_page_fast_async(url)
-    
-    if fast_html:
-        if not is_html_shell(fast_html):
-            logging.info(f"[Fast Pass] Scraped static content from: {url}")
-            return url, clean_html(fast_html)
-        else:
-            logging.warning(f"[Slow Pass] Static HTML for {url} looks like a JS shell — will fallback to Playwright.")
-    else:
-        logging.warning(f"[Slow Pass] Fast fetch failed or returned empty for {url}. Using Playwright...")
+    Static-first, dynamic-only-if-needed.
 
-    # 3. Slow Pass: Use robust Playwright
-    # Note: fetch_page_robust_async *already* returns cleaned HTML
+    IMPORTANT: fetch_page_fast_async already returns CLEANED TEXT, not raw HTML.
+    Two bugs followed from treating its output as HTML:
+
+      * clean_html() was applied a second time. BeautifulSoup over tagless text
+        finds no <p>/<h1>/<li> elements, so find_all() returns nothing and the
+        function yields "". Every successfully scraped page became empty, which
+        is why runs logged "[Fast Pass] Scraped static content from: ..." for
+        several URLs and then "No pages fetched to index. Indexed 0".
+      * is_html_shell() was fed that text. It judges raw markup and treats
+        anything under 2000 bytes as an empty shell, so good pages were
+        misclassified and escalated to Playwright, making indexing far slower.
+
+    Cleaned text is judged on its own terms here: enough characters means we
+    keep it, otherwise escalate to Playwright (which does return raw HTML and
+    therefore still needs clean_html, applied inside fetch_page_robust_async).
+    """
+    url, fast_text = await fetch_page_fast_async(url)
+
+    if fast_text and len(fast_text.strip()) >= config.WEB_MIN_PAGE_CHARS:
+        logging.info(f"[Fast Pass] {len(fast_text)} chars of static content from: {url}")
+        return url, fast_text
+
+    if fast_text:
+        logging.info(
+            f"[Slow Pass] Only {len(fast_text.strip())} chars from {url} "
+            f"(need {config.WEB_MIN_PAGE_CHARS}); trying Playwright."
+        )
+    else:
+        logging.info(f"[Slow Pass] Fast fetch empty for {url}; trying Playwright.")
+
     return await fetch_page_robust_async(browser, url)
-# --- *** END OF HYBRID LOGIC *** ---
 
 
 # -----------------------------------------------
 # OPTIMIZED BATCH-BASED PIPELINE
 # -----------------------------------------------
 
-# ... (is_relevant_by_vector and deduplicate_by_vector are unchanged) ...
 def is_relevant_by_vector(
     q_emb: np.ndarray, 
     chunk_emb: np.ndarray, 
@@ -149,25 +166,36 @@ def is_relevant_by_vector(
     return sim >= threshold
 
 def deduplicate_by_vector(
-    candidate_emb: np.ndarray, 
+    candidate_emb: np.ndarray,
     distance_threshold: float = config.DEDUPLICATION_THRESHOLD
 ) -> bool:
-    cosine_threshold = 1.0 - distance_threshold 
+    """
+    True if the chunk is novel enough to store.
+
+    Chroma returns a squared-L2 DISTANCE, not a similarity. The previous version
+    compared that raw distance against `1 - threshold` as though it were a
+    cosine similarity, which inverted the test: genuinely novel chunks (large
+    distance) were discarded as duplicates, and near-identical chunks (small
+    distance) were kept. That is why the corpus filled with repeats while new
+    material was dropped.
+    """
+    similarity_threshold = 1.0 - distance_threshold  # e.g. 0.05 -> 0.95
     try:
         neighbors = chroma.similarity_search_by_vector_with_relevance_scores(
-            embedding=list(candidate_emb), 
+            embedding=list(candidate_emb),
             k=1
         )
         if not neighbors:
-            return True 
-        doc, score = neighbors[0]
-        if score > cosine_threshold:
-            return False 
-        else:
-            return True 
+            return True
+        _doc, raw_score = neighbors[0]
+        similarity = distance_to_similarity(raw_score)
+        if similarity >= similarity_threshold:
+            logging.debug(f"Dropping near-duplicate chunk (sim={similarity:.3f})")
+            return False
+        return True
     except Exception as e:
         logging.warning(f"Deduplication check-by-vector failed: {e}")
-        return True 
+        return True
 
 async def _index_urls_core_async(urls: List[str], topic: Optional[str] = None) -> int:
     """
@@ -251,23 +279,40 @@ async def _index_urls_core_async(urls: List[str], topic: Optional[str] = None) -
         return 0
 
     logging.info(f"Adding {len(final_docs_to_add)} new chunks to vector store...")
+    # We already embedded every chunk above. LangChain's Chroma.add_documents()
+    # accepts an `embeddings=` kwarg but silently swallows it via **kwargs and
+    # re-embeds everything, doubling the cost of a full index run. Write through
+    # the underlying collection so the vectors we computed are actually used,
+    # and fall back to the public API if the private attribute is unavailable.
+    added_directly = False
     try:
-        chroma.add_documents(
-            documents=final_docs_to_add,
-            embeddings=final_embeddings_to_add,
-        )
+        collection = getattr(chroma, "_collection", None)
+        if collection is not None:
+            collection.add(
+                ids=[str(uuid.uuid4()) for _ in final_docs_to_add],
+                embeddings=[list(map(float, e)) for e in final_embeddings_to_add],
+                documents=[d.page_content for d in final_docs_to_add],
+                metadatas=[d.metadata for d in final_docs_to_add],
+            )
+            added_directly = True
     except Exception as e:
-        logging.error(f"Failed to add documents with pre-computed embeddings: {e}")
+        logging.warning(f"Direct collection add failed ({e}); falling back to add_documents().")
+
+    if not added_directly:
         try:
-            logging.info("Falling back to standard add_documents()...")
             chroma.add_documents(documents=final_docs_to_add)
         except Exception as e2:
-            logging.error(f"Chroma fallback add also failed: {e2}")
+            logging.error(f"Chroma add_documents also failed: {e2}")
+            return 0
 
-    try:
-        chroma.persist()
-    except Exception as e:
-        logging.warning(f"Chroma persist failed: {e}")
+    # Chroma >= 0.4 persists automatically; persist() was removed and raises.
+    # Kept guarded purely for older chromadb installs.
+    persist = getattr(chroma, "persist", None)
+    if callable(persist):
+        try:
+            persist()
+        except Exception:
+            logging.debug("chroma.persist() unavailable (expected on chromadb >= 0.4).")
 
     # ✅ ALWAYS persist the KG graph to disk at the end of a batch
     try:
@@ -284,7 +329,6 @@ async def _index_urls_core_async(urls: List[str], topic: Optional[str] = None) -
 # -----------------------------------------------
 
 def index_urls(urls: List[str], topic: Optional[str] = None) -> int:
-    # (Same as before)
     n_indexed = 0
     if not urls: return n_indexed
     urls_to_index = [u for u in urls if u not in _indexed_urls]
@@ -296,7 +340,6 @@ def index_urls(urls: List[str], topic: Optional[str] = None) -> int:
     return n_indexed
 
 def web_search_and_index(query: str, max_results: int = 8, topic: Optional[str] = None) -> List[str]:
-    # (Same as before)
     q = query.strip()
     logging.info(f"Async Web search (target): '{q}'")
     try:
@@ -317,7 +360,6 @@ def web_search_and_index(query: str, max_results: int = 8, topic: Optional[str] 
         return []
 
 def process_indexing_queue():
-    # (Same as before)
     queue_file = config.INDEXING_QUEUE_FILE
     if not os.path.exists(queue_file):
         return False
@@ -341,7 +383,6 @@ def process_indexing_queue():
         return False
 
 def start_watch_mode(poll_interval: int = 10):
-    # (Same as before)
     logging.info(f"Indexer running in WATCH mode. Checking '{config.INDEXING_QUEUE_FILE}' every {poll_interval}s...")
     while True:
         try:
@@ -356,7 +397,6 @@ def start_watch_mode(poll_interval: int = 10):
             time.sleep(60)
 
 if __name__ == "__main__":
-    # (Same as before)
     parser = argparse.ArgumentParser(description="Offline Indexing Worker")
     parser.add_argument("--file", type=str, help="Path to a text file with one topic per line for batch indexing.")
     parser.add_argument("--query", type=str, help="A single query to search and index.")

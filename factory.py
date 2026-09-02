@@ -7,10 +7,16 @@ services (LLMs, Embedders, DBs) for the application.
 import logging
 import config
 
+# Chroma's telemetry hook is broken across common chromadb/posthog version pairs
+# ("capture() takes 1 positional argument but 3 were given") and logs the failure
+# at ERROR on every client call, which buries real errors. config.py disables
+# telemetry by env var; this silences the logger too, for versions that ignore it.
+logging.getLogger("chromadb.telemetry").setLevel(logging.CRITICAL)
+
 # --- Model & Service Imports ---
 from langchain_community.vectorstores import Chroma
 from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+from langchain_openai import OpenAIEmbeddings
 from groq import Groq
 try:
     from sentence_transformers import CrossEncoder
@@ -53,21 +59,18 @@ def get_embedding_model():
 def get_vector_store(embeddings):
     """
     Builds the vector store from config.
-    This version uses the correct, compatible LangChain embeddings object.
     """
     logging.info(f"Loading vector store: path={config.VECTOR_DB_CONFIG['path']}, collection={config.VECTOR_DB_CONFIG['collection_name']}")
     
-    # --- THIS IS THE FIX ---
-    # We MUST pass the LangChain-compatible 'embeddings' object
+    # The embedding_function must be the LangChain embeddings object, not a
+    # raw model, or Chroma will silently embed with its own default.
     db = Chroma(
         collection_name=config.VECTOR_DB_CONFIG["collection_name"],
         persist_directory=config.VECTOR_DB_CONFIG["path"],
-        embedding_function=embeddings  # <-- PASS THE CORRECT 'embeddings' OBJECT
+        embedding_function=embeddings,
     )
-    # --- END OF FIX ---
 
     try:
-        # Now this probe will work
         db.similarity_search_with_score("probe", k=1)
         logging.info("Vector DB probe successful.")
     except Exception as e:
