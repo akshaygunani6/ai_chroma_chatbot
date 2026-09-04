@@ -1,0 +1,642 @@
+# retrieval.py
+"""
+Hybrid retrieval: the lexical half of the recall problem.
+
+Everything retrieved in this project so far came from ONE channel — a dense
+vector search over BGE embeddings. That channel is good at meaning and bad at
+names. Embeddings place "Zyntrix 400", "Zyntrix 200" and "Zyntrex" within a hair of
+each other because they *are* semantically near-identical: same brand, same
+category, same page template. The distinction the user cares about — the exact
+token they typed — is the one an embedding is designed to smooth away.
+
+That is the Nova C failure in general form. Ranking search results by exact name
+(`scoring.name_specificity`) fixed it for the WEB path. The LOCAL path had the
+same hole and no equivalent fix: a chunk from the middle of the Zyntrex page and a
+chunk from the middle of the Zyntrix 400 page are near-indistinguishable vectors.
+
+Two standard, well-measured techniques close it, and neither costs an LLM call:
+
+  1. BM25 over the same corpus, fused with the dense results by Reciprocal Rank
+     Fusion. Sparse retrieval scores exact term overlap, so a rare token like
+     "zyntrix" dominates; dense retrieval catches paraphrase. Published lift for
+     hybrid+RRF over either channel alone is ~7% NDCG on retrieval benchmarks,
+     and it is larger on corpora like this one where the discriminating tokens
+     are product names rather than concepts.
+
+  2. Contextual chunk headers. A chunk carries no document identity once split,
+     so "Take one capsule three times daily" is an orphan sentence that matches
+     every product page equally. Prepending "NOVA C — vitalishealth.com" before
+     embedding restores it. Anthropic measured a 35% drop in retrieval failures
+     from this alone, 67% combined with reranking.
+
+RRF is used rather than weighted score averaging because BM25 scores are
+unbounded and cosine similarities are in [0,1]; there is no stable way to
+normalize one onto the other, and every attempt drifts as the corpus grows.
+RRF only reads rank positions, so the two channels never need a shared scale.
+
+Stdlib + numpy only, and NO project imports — same rule as `scoring.py`, so the
+retrieval maths stays unit-testable without loading BGE-large and a
+cross-encoder. Never import config, factory, utils or rag_core here.
+"""
+
+import math
+import re
+from collections import Counter
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+# --- Tokenization ---------------------------------------------------------
+# Kept deliberately simple and shared by BM25 and the term extractor so that a
+# query token and a document token are produced by the same rule. A mismatch
+# here is invisible: retrieval just quietly gets worse.
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+# Stopwords hurt BM25 twice over: they inflate document length (the `b`
+# normalization penalises long documents) and they match everything, so they
+# contribute rank noise at high IDF cost. This is the standard short list plus
+# the question words that open most queries in this product.
+_STOPWORDS = frozenset("""
+a an the and or but if then than that this these those of in on at to for from
+by with without about into over under again further is are was were be been
+being am do does did doing have has had having i me my we our you your he she
+it its they them their what which who whom whose when where why how all any
+both each few more most other some such no nor not only own same so too very
+can will just should now as also please tell give show me
+""".split())
+
+
+def tokenize(text: str) -> List[str]:
+    """Lowercase alphanumeric tokens, stopwords removed."""
+    return [t for t in _TOKEN_RE.findall((text or "").lower())
+            if t not in _STOPWORDS and len(t) > 1]
+
+
+# --- BM25 -----------------------------------------------------------------
+# Okapi BM25 with the standard parameters. k1 controls how fast term-frequency
+# saturates (1.5 means the 5th occurrence of a word adds far less than the 2nd);
+# b controls length normalization (0.75 partially penalises long documents).
+# These are the values the original TREC work settled on and there is no reason
+# to tune them before there is an eval set large enough to measure the change.
+
+BM25_K1 = 1.5
+BM25_B = 0.75
+
+
+class BM25:
+    """
+    Sparse lexical scorer over a fixed set of documents.
+
+    Built per-query over a retrieved candidate pool rather than maintained as a
+    standing index over all of Chroma. That is a deliberate trade: a standing
+    index would add recall (it could surface a document dense retrieval never
+    returned) but has to be rebuilt on every write and kept in memory in both
+    the online and offline process, which is exactly the kind of shared mutable
+    state that is already a known problem here (`_indexed_urls`). Instead the
+    lexical CHANNEL is served by Chroma's own `$contains` filter — see
+    `lexical_query_terms` — and BM25 does the scoring once both pools are in
+    hand. Corpus statistics therefore describe the pool, not the collection,
+    which is the correct reference set for ranking within it.
+    """
+
+    def __init__(self, documents: Sequence[str]):
+        self.docs: List[List[str]] = [tokenize(d) for d in documents]
+        self.n = len(self.docs)
+        self.doc_len = [len(d) for d in self.docs]
+        self.avg_len = (sum(self.doc_len) / self.n) if self.n else 0.0
+        self.freqs: List[Counter] = [Counter(d) for d in self.docs]
+
+        df: Counter = Counter()
+        for tokens in self.docs:
+            df.update(set(tokens))
+        # Robertson/Sparck-Jones IDF with the +0.5 smoothing, floored at a small
+        # positive value. Without the floor a term appearing in more than half
+        # the pool scores NEGATIVE, so a document containing the query term
+        # ranks BELOW one that does not — the opposite of the intent.
+        self.idf: Dict[str, float] = {
+            term: max(1e-6, math.log(1.0 + (self.n - freq + 0.5) / (freq + 0.5)))
+            for term, freq in df.items()
+        }
+
+    def score(self, query: str) -> List[float]:
+        """BM25 score of every document against `query`; same order as input."""
+        terms = tokenize(query)
+        if not terms or not self.n:
+            return [0.0] * self.n
+
+        out: List[float] = []
+        for i in range(self.n):
+            freqs, length = self.freqs[i], self.doc_len[i]
+            norm = BM25_K1 * (1 - BM25_B + BM25_B * length / (self.avg_len or 1))
+            total = 0.0
+            for term in terms:
+                tf = freqs.get(term, 0)
+                if not tf:
+                    continue
+                total += self.idf.get(term, 0.0) * (tf * (BM25_K1 + 1)) / (tf + norm)
+            out.append(total)
+        return out
+
+    def top_n(self, query: str, n: int) -> List[int]:
+        """Indices of the n best-scoring documents, best first, zeros dropped."""
+        scored = [(s, i) for i, s in enumerate(self.score(query)) if s > 0]
+        scored.sort(key=lambda p: (-p[0], p[1]))
+        return [i for _, i in scored[:n]]
+
+
+# --- Reciprocal Rank Fusion ----------------------------------------------
+
+RRF_K = 60  # the constant from the original Cormack et al. paper
+
+
+def reciprocal_rank_fusion(rankings: Sequence[Sequence], k: int = RRF_K,
+                           weights: Optional[Sequence[float]] = None) -> List[Tuple[object, float]]:
+    """
+    Merge several ranked lists into one, by rank position alone.
+
+    Each list contributes `weight / (k + rank)` to every key it contains, so a
+    document ranked well by BOTH channels beats one ranked first by a single
+    channel — which is precisely the discrimination this exists to make. A chunk
+    that is both semantically close and contains the exact product name is the
+    one that should win.
+
+    `k` damps the influence of the very top positions; at k=60 the gap between
+    rank 1 and rank 2 is small, so a single channel cannot dictate the result.
+    Keys may be any hashable (document id, url, chunk hash).
+
+    Returns [(key, fused_score), ...] best first.
+    """
+    if weights is None:
+        weights = [1.0] * len(rankings)
+
+    scores: Dict[object, float] = {}
+    first_seen: Dict[object, int] = {}
+    for list_i, (ranking, weight) in enumerate(zip(rankings, weights)):
+        for rank, key in enumerate(ranking):
+            scores[key] = scores.get(key, 0.0) + weight / (k + rank + 1)
+            first_seen.setdefault(key, list_i * 10_000 + rank)
+
+    # Ties broken by earliest appearance so the order is deterministic; an
+    # unstable sort here makes eval runs irreproducible for no reason.
+    return sorted(scores.items(), key=lambda kv: (-kv[1], first_seen[kv[0]]))
+
+
+# --- The lexical channel --------------------------------------------------
+
+# Navigational and comparative filler that is weak in ANY corpus: it describes
+# the shape of a request, not its subject. Deliberately domain-NEUTRAL — an
+# earlier version listed "supplement", "tablet", "mg", "india", "africa", which
+# silently tuned the retriever to one company's catalogue and one company's
+# markets. What counts as a common word is a property of the corpus, not
+# something to guess in advance, and the caller already measures it: the
+# `$contains` hit count per term IS document frequency, and the rarest term is
+# chosen as the key from that. Let the data decide; keep this list to words
+# that carry no subject anywhere.
+_WEAK_TERMS = frozenset("""
+page home about contact click here more info information details
+best top good new latest cheap free online site website
+""".split())
+
+
+def lexical_query_terms(query: str, entity: Optional[str] = None,
+                        limit: int = 3,
+                        extra_weak: Optional[Iterable[str]] = None) -> List[str]:
+    """
+    The few tokens worth running an exact-match scan for.
+
+    A `$contains` filter over the whole collection is a linear scan, so this
+    must stay short and must only contain terms that genuinely discriminate.
+    The entity is preferred when present: it is the thing the user named, and
+    it is exactly what the dense channel blurs.
+
+    Numbers are kept even though they are short — the "400" in a product name
+    like "Zyntrix 400" is the entire difference between two products, and
+    dropping it recreates the bug this module exists to fix.
+
+    This is only a cheap pre-filter to avoid spending a corpus scan on a word
+    that carries no subject in any language. The real judgement of "too common
+    to be a key" is made from the corpus itself — see `LEXICAL_MAX_DF` — since
+    that is a property of the indexed data, not of English. `extra_weak` is an
+    escape hatch and should normally stay empty.
+    """
+    weak = _WEAK_TERMS | {w.lower() for w in (extra_weak or ())}
+    terms: List[str] = []
+    seen = set()
+
+    for source in (entity or "", query or ""):
+        for tok in tokenize(source):
+            if tok in seen or tok in weak:
+                continue
+            # Single letters are noise; two-char tokens are kept only if numeric
+            # (a "60" in a pack size), since short words are rarely distinctive.
+            if len(tok) < 3 and not tok.isdigit():
+                continue
+            seen.add(tok)
+            terms.append(tok)
+        if terms and source == (entity or "") and entity:
+            break  # the entity alone was enough; do not dilute it with the query
+
+    # Ordered by how name-like each token is, THEN truncated. Query order would
+    # be wrong: the subject often arrives last ("what is the best supplement
+    # for X"), and taking the first `limit` tokens would keep the question's
+    # framing and throw away the thing being asked about.
+    terms.sort(key=lambda t: -_name_prior(t, query))
+    return terms[:limit]
+
+
+def _name_prior(token: str, query: str) -> float:
+    """
+    How likely is this token to be a NAME rather than ordinary vocabulary?
+
+    Three signals, all language-general and corpus-independent — this only has
+    to order the candidates well enough that the real key survives truncation;
+    the corpus itself makes the final judgement (see `LEXICAL_MAX_DF`).
+
+      * Capitalised in the query but not sentence-initial. The user typed a
+        proper noun. Strongest available signal, and free.
+      * Contains a digit. Model numbers, dosages, years and versions are almost
+        always the discriminating part of a name.
+      * Length, as a weak tie-break: longer words are rarer words.
+    """
+    score = 0.0
+    if any(ch.isdigit() for ch in token):
+        score += 2.0
+
+    # Capitalised somewhere other than the very start of the query.
+    for m in re.finditer(rf"(?<![a-z0-9])({re.escape(token)})(?![a-z0-9])",
+                         (query or "").lower()):
+        original = (query or "")[m.start(1):m.end(1)]
+        if original[:1].isupper() and m.start(1) > 0:
+            score += 3.0
+            break
+
+    return score + min(len(token), 12) / 100.0
+
+
+def casing_variants(term: str) -> List[str]:
+    """
+    The spellings a case-SENSITIVE substring filter has to be asked about.
+
+    Chroma's `$contains` matches bytes, not words, and does not fold case.
+    Query tokens arrive lowercased from `tokenize`, while the text they need to
+    match is usually capitalised — a contextual header reads "[Zyntrix —
+    vitalishealth.com]". Measured: searching "zyntrix" returned nothing at all from
+    a corpus that contained "Zyntrix" on two chunks, so the whole lexical channel
+    silently did nothing for exactly the product-name queries it exists to
+    serve.
+    """
+    t = (term or "").strip()
+    if not t:
+        return []
+    seen, out = set(), []
+    for v in (t.lower(), t.capitalize(), t.upper(), t):
+        if v and v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out
+
+
+_URL_HOST_RE = re.compile(r"https?://([^/\s]+)", re.IGNORECASE)
+
+
+def name_tokens(text: str) -> set:
+    """
+    The tokens in `text` that name a specific THING, rather than describe it.
+
+    Three language-general signals, no vocabulary list and no domain knowledge:
+
+      * capitalised somewhere other than the start of the text — the writer
+        typed a proper noun;
+      * contains a digit — model numbers, dosages, versions, years;
+      * the host of any URL — a question naming a site is about that site.
+
+    Used to decide whether two questions are about the same subject.
+    "plan a digital campaign for X" and "help me plan an online campaign for X"
+    are the same question; the same sentence with a different X is not. Ordinary
+    words differ freely between paraphrases, so comparing every distinctive
+    token rejects honest rephrasings; comparing only names does not.
+    """
+    out = set()
+    body = text or ""
+
+    for host in _URL_HOST_RE.findall(body):
+        host = host.lower().removeprefix("www.")
+        out.update(t for t in _TOKEN_RE.findall(host)
+                   if len(t) > 1 and t not in ("com", "org", "net", "www",
+                                               "http", "https", "co", "io"))
+
+    # Strip URLs before scanning prose, so path segments are not read as words.
+    prose = re.sub(r"https?://\S+", " ", body)
+    for m in re.finditer(r"[A-Za-z][A-Za-z0-9-]*|\d[\w-]*", prose):
+        word, start = m.group(0), m.start()
+        low = word.lower()
+        if low in _STOPWORDS or len(low) < 2:
+            continue
+        if any(ch.isdigit() for ch in word):
+            out.update(t for t in _TOKEN_RE.findall(low) if len(t) > 1 or t.isdigit())
+        elif word[0].isupper() and start > 0:
+            out.add(low)
+    return out
+
+
+def same_subject(a: str, b: str, min_overlap: float = 0.7) -> bool:
+    """
+    Are two questions about the same thing?
+
+    When either question names something, the named things must match exactly:
+    "campaign for X 400" and "campaign for X 200" are different questions, and
+    so are "campaign for X" and "campaign for X 400".
+
+    When NEITHER names anything — an all-lowercase question, or a general one —
+    there is nothing to compare, so it falls back to term overlap. The bar there
+    is high (0.7) because the swap this must still catch is a single word:
+    "plan a campaign for <a>" vs "plan a campaign for <b>" shares two thirds of
+    its terms while asking about entirely different things. Stopwords are
+    already removed, so a genuine rephrasing of a question with no name in it
+    usually overlaps far more than that.
+
+    Nothing here knows about any brand, product or site; the names are whatever
+    the questions themselves contain.
+    """
+    na, nb = name_tokens(a), name_tokens(b)
+    if na or nb:
+        return na == nb
+
+    ta, tb = set(tokenize(a)), set(tokenize(b))
+    if not ta and not tb:
+        return True
+    union = ta | tb
+    return bool(union) and len(ta & tb) / len(union) >= min_overlap
+
+
+def contains_term(text: str, term: str) -> bool:
+    """
+    Does `text` contain `term` as a WHOLE WORD?
+
+    Chroma's `$contains` is a raw substring filter, and that is not what a
+    lexical channel wants. Measured live on this corpus: "nat" matched
+    *natural*, *nature* and *alternative*; "liver" matched *delivers*; "400"
+    matched *1400 calories*. The channel returned 20 chunks for "Nova C
+    vitamin", every one of them from a protein-foods blog, and RRF duly
+    promoted them — hybrid retrieval made the answer WORSE than dense alone.
+
+    So every `$contains` hit is re-checked here on a word boundary before it is
+    allowed into the pool.
+    """
+    if not text or not term:
+        return False
+    return re.search(rf"(?<![a-z0-9]){re.escape(term.lower())}(?![a-z0-9])",
+                     text.lower()) is not None
+
+
+# --- Contextual chunk headers --------------------------------------------
+
+_SLUG_SPLIT_RE = re.compile(r"[-_]+")
+
+# Title-case particles: lowercase unless they open the name.
+_PARTICLES = frozenset("of the and or for in on at to a an with by from".split())
+
+
+def title_from_url(url: str) -> str:
+    """
+    A human-readable name from a URL slug, for pages whose title we never got.
+
+    Product pages are the case that matters: `/products/general-wellbeing/nova-c`
+    yields "Nova C". The category segments are dropped because they are shared by
+    every sibling product and so carry no discriminating signal — which is the
+    whole point of the header.
+    """
+    if not url:
+        return ""
+    slug = url.rstrip("/").split("?")[0].split("#")[0].split("/")[-1]
+    slug = re.sub(r"\.(html?|php|aspx?)$", "", slug, flags=re.IGNORECASE)
+    words = [w for w in _SLUG_SPLIT_RE.split(slug) if w]
+    if not words:
+        return ""
+
+    out = []
+    for i, w in enumerate(words):
+        if len(w) == 1 and w.isalpha():
+            # The "C" in "nova-c" is a product designation, not a word.
+            out.append(w.upper())
+        elif i and w.lower() in _PARTICLES:
+            # "board-of-executives" is "Board of Executives", not "Board OF
+            # Executives". Never applies to the first word, which is a name.
+            out.append(w.lower())
+        else:
+            out.append(w.capitalize())
+    return " ".join(out)
+
+
+def chunk_header(url: str = "", title: str = "", topic: str = "") -> str:
+    """
+    The one-line document identity prepended to every chunk before embedding.
+
+    Kept SHORT and free — no LLM call. Anthropic's version asks a model to write
+    a sentence situating the chunk in its document, which is better but costs a
+    call per chunk. This project has a 200,000 token/day ceiling (invariant 32),
+    so a per-chunk LLM pass would consume the entire daily budget on indexing
+    and leave nothing to answer questions with. Title plus domain recovers most
+    of the benefit for a product catalogue, where the document identity IS the
+    product name.
+
+    Returns "" when there is nothing identifying to say, so a chunk is never
+    padded with noise.
+    """
+    name = (title or "").strip() or title_from_url(url)
+    domain = ""
+    if url:
+        m = re.match(r"https?://([^/]+)", url)
+        if m:
+            domain = m.group(1).lower().removeprefix("www.")
+
+    bits = [b for b in (name, (topic or "").strip(), domain) if b]
+    # Drop a topic that merely repeats the title; duplicated tokens skew BM25
+    # term frequency and make the header look like the most important sentence
+    # in the chunk.
+    seen, unique = set(), []
+    for b in bits:
+        key = b.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(b)
+    return " — ".join(unique)
+
+
+def contextualize(chunk: str, url: str = "", title: str = "",
+                  topic: str = "") -> str:
+    """
+    `chunk` with its document identity prepended, ready to embed and to index.
+
+    Applied at INDEX time, before embedding, so the stored vector carries the
+    identity. Applying it only at query time would change nothing: the vectors
+    already in Chroma would still be context-free.
+    """
+    header = chunk_header(url=url, title=title, topic=topic)
+    if not header:
+        return chunk
+    # Idempotent: re-indexing a page must not stack headers.
+    if (chunk or "").lstrip().startswith(f"[{header}]"):
+        return chunk
+    return f"[{header}]\n{chunk}"
+
+
+_HEADER_RE = re.compile(r"^\s*\[[^\]\n]{1,160}\]\n")
+
+
+def strip_header(chunk: str) -> str:
+    """
+    Remove the header again before the chunk is shown to a user or a model.
+
+    The header helps retrieval and hurts synthesis: the model treats a bracketed
+    line as a citation or a heading and sometimes copies it into the answer.
+    """
+    return _HEADER_RE.sub("", chunk or "", count=1)
+
+
+# --- Conversational query resolution -------------------------------------
+
+_PRONOUN_START_RE = re.compile(
+    r"^\s*(?:and\s+|but\s+|so\s+|also\s+)?"
+    r"(?:what|which|how|when|where|why|who|is|are|does|do|can|could|should|tell|give)?"
+    r"\s*(?:about\s+)?"
+    r"\b(it|its|it's|that|this|they|them|their|these|those|the same|there)\b",
+    re.IGNORECASE,
+)
+
+# A follow-up rarely exceeds a handful of words: "and the dosage?", "in Kenya?"
+_MAX_FOLLOWUP_TOKENS = 8
+
+
+def looks_like_followup(query: str) -> bool:
+    """
+    Does this question depend on the previous turn to make sense?
+
+    Two independent signals, either sufficient: it opens with a pronoun
+    referring to something unnamed ("what about its dosage"), or it is a bare
+    fragment with no subject of its own ("and in Kenya?", "side effects?").
+
+    Deliberately conservative. Rewriting a self-contained question by pasting a
+    stale entity in front of it is far worse than leaving a follow-up
+    unresolved: the first silently answers the wrong question, the second
+    merely retrieves poorly.
+    """
+    q = (query or "").strip()
+    if not q:
+        return False
+    if _PRONOUN_START_RE.match(q):
+        return True
+
+    tokens = tokenize(q)
+    if len(tokens) > _MAX_FOLLOWUP_TOKENS:
+        return False
+    # A fragment that names nothing capitalised and no digits has no subject of
+    # its own. "side effects?" qualifies; "Zyntrix 400 dosage" does not.
+    body = re.sub(r"^(and|but|so|also|what|how|about|ok|okay)\b\s*", "", q,
+                  flags=re.IGNORECASE)
+    has_own_subject = bool(re.search(r"[A-Z][a-z]|\d", body))
+    return not has_own_subject and len(tokens) <= 5
+
+
+def resolve_followup(query: str, history: Optional[Iterable[str]] = None,
+                     last_entity: Optional[str] = None) -> str:
+    """
+    Rewrite a follow-up into a standalone question, or return it unchanged.
+
+    Retrieval embeds the query text. "what about its dosage?" embeds to nothing
+    useful — there is no subject in it — so the vector lands in an unrelated
+    region and the answer is drawn from whatever happened to be nearby. The
+    conversation history is already passed to intent detection; it was never
+    used to fix the RETRIEVAL query, which is where it matters most.
+
+    Deterministic and free: no LLM call, because a rewrite that needs a model
+    would be skipped under quota exactly when the user is deep in a
+    conversation and follow-ups are most likely.
+    """
+    q = (query or "").strip()
+    if not q or not looks_like_followup(q):
+        return q
+
+    subject = (last_entity or "").strip() or _last_subject(history)
+    if not subject:
+        return q
+    if subject.lower() in q.lower():
+        return q
+
+    return f"{q.rstrip('?').strip()} — {subject}"
+
+
+_ENTITY_RE = re.compile(r"\b([A-Z][A-Za-z]*(?:[-\s][A-Z0-9][A-Za-z0-9]*){0,3})\b")
+
+
+def _last_subject(history: Optional[Iterable[str]]) -> str:
+    """
+    The most recent proper noun in the conversation, newest turn first.
+
+    A crude heuristic on purpose. `detect_intent_full` already returns a proper
+    entity and should be preferred by the caller via `last_entity`; this is the
+    fallback for when intent detection returned nothing, which happens whenever
+    the model is in quota cooldown.
+    """
+    for turn in reversed(list(history or [])):
+        text = str(turn or "")
+        # Strip a leading role label ("User: ...", "Assistant: ...").
+        text = re.sub(r"^\s*(user|assistant|you|bot)\s*:\s*", "", text,
+                      flags=re.IGNORECASE)
+        for cand in _ENTITY_RE.findall(text):
+            cleaned = cand.strip()
+            if len(cleaned) < 3:
+                continue
+            if cleaned.lower() in _STOPWORDS:
+                continue
+            # Sentence-initial capitals are not proper nouns. Require either a
+            # second capitalised word or an internal digit ("Nova C", "Zyntrix 400").
+            if not re.search(r"[-\s][A-Z0-9]|\d", cleaned):
+                continue
+            return cleaned
+    return ""
+
+
+# --- Retrieval quality metrics -------------------------------------------
+
+def recall_at_k(retrieved: Sequence[str], relevant: Sequence[str],
+                k: int) -> float:
+    """
+    Fraction of the known-relevant items that appear in the top k.
+
+    Separating this from end-to-end answer quality is the single most useful
+    diagnostic a RAG system can have: it says whether a bad answer was caused
+    by retrieval failing to find the evidence, or by generation failing to use
+    it. Those have completely different fixes, and without this number the
+    choice is guesswork — which is how weeks get spent tuning a reranker when
+    the document was never retrieved at all.
+    """
+    if not relevant:
+        return 1.0
+    top = {_key(r) for r in retrieved[:k]}
+    hits = sum(1 for r in relevant if _key(r) in top)
+    return hits / len(relevant)
+
+
+def mean_reciprocal_rank(retrieved: Sequence[str],
+                         relevant: Sequence[str]) -> float:
+    """
+    1/rank of the first relevant item, 0.0 if none. Rewards ranking it FIRST.
+
+    Recall@k says the evidence was somewhere in the pool; MRR says whether it
+    survived the context budget. With ~8 chunks fitting under the TPM cap
+    (invariant 16), rank 1 and rank 20 are the difference between an answer and
+    a shrug.
+    """
+    keys = [_key(r) for r in relevant]
+    for i, item in enumerate(retrieved):
+        if _key(item) in keys:
+            return 1.0 / (i + 1)
+    return 0.0
+
+
+def _key(item: object) -> str:
+    """URLs compare without scheme, trailing slash or query string."""
+    s = str(item or "").strip().lower()
+    s = re.sub(r"^https?://(www\.)?", "", s)
+    return s.split("?")[0].rstrip("/")

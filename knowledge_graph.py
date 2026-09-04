@@ -161,14 +161,14 @@ def _extract_triples_with_llm(
     )
 
     try:
-        completion = llm_client.chat.completions.create(
-            model=LLM_MODEL_NAME,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.0,
-            max_tokens=800,
+        # Through the shared pool, so indexing shares the same quota accounting
+        # and failover as the query path. Indexing makes one LLM call per page,
+        # so it is the largest consumer of the daily allowance.
+        from llm import chat as _llm_chat
+        completion = _llm_chat(
+            [{"role": "system", "content": system_prompt},
+             {"role": "user", "content": user_prompt}],
+            temperature=0.0, max_tokens=800,
         )
         resp = completion.choices[0].message.content or "[]"
 

@@ -15,7 +15,11 @@ from bs4 import BeautifulSoup
 logging.disable(logging.CRITICAL)
 
 _WANTED = {"clean_html", "looks_like_boilerplate", "_table_to_text",
-           "_link_density", "_attr_text", "_CHROME_RE", "_BOILERPLATE_PHRASES"}
+           "_link_density", "_attr_text", "_CHROME_RE", "_BOILERPLATE_PHRASES",
+           # clean_html's guards against the two failures that blanked whole
+           # pages: undecodable response bodies, and chrome removal deleting
+           # the document. Extracting clean_html without them raises NameError.
+           "looks_like_html", "_NEVER_CHROME", "_NEGATED_CHROME_RE"}
 
 
 def _load():

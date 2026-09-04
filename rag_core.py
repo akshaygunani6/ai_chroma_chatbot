@@ -45,12 +45,20 @@ from utils import (
     embed_query_text, embed_texts, cosine_sim, _lexical_score,
     detect_intent_full, google_search_sync, detect_country,
     fetch_pages_parallel, distance_to_similarity,
+    extract_urls, asks_about_whole_site, discover_site_urls, subject_of_task,
+    clarifying_question,
+    name_specificity, variant_names,
 )
 import config
 import prompts
 from scoring import normalize_scores as _normalize
 from cache import (cache_get_answer, cache_set_answer, cache_get_url, cache_set_url,
                    record_domain_result, domain_reliability)
+from llm import QuotaExceeded, quota_message, create as _create, chat as _chat
+from grounding import check_grounding, grounding_note
+from retrieval import (BM25, reciprocal_rank_fusion, lexical_query_terms,
+                       resolve_followup, strip_header, contextualize,
+                       contains_term, casing_variants)
 from knowledge_graph import build_kg_context_for_query
 import feedback
 
@@ -80,42 +88,6 @@ def _iter_llm_stream(stream) -> Generator[str, None, None]:
             continue
 
 
-def _create(messages: List[Dict], temperature: float, max_tokens: int,
-            stream: bool = False, json_mode: bool = False):
-    """
-    Call the LLM, degrading gracefully when optional params are unsupported.
-
-    `reasoning_effort` and `response_format` are both rejected by some
-    providers/models, so each is attempted and dropped on failure rather than
-    being allowed to fail the request.
-    """
-    base = dict(model=LLM_MODEL_NAME, messages=messages,
-                temperature=temperature, max_tokens=max_tokens, stream=stream)
-    if json_mode:
-        base["response_format"] = {"type": "json_object"}
-
-    if config.LLM_REASONING_EFFORT:
-        try:
-            return llm_client.chat.completions.create(
-                **base, reasoning_effort=config.LLM_REASONING_EFFORT
-            )
-        except Exception as e:
-            logging.debug(f"reasoning_effort unsupported ({e}); retrying without it.")
-    try:
-        return llm_client.chat.completions.create(**base)
-    except Exception as e:
-        if json_mode:
-            logging.debug(f"JSON mode unsupported ({e}); retrying without it.")
-            base.pop("response_format", None)
-            return llm_client.chat.completions.create(**base)
-        raise
-
-
-def _chat(messages: List[Dict], temperature: float, max_tokens: int, json_mode: bool = False):
-    """Non-streaming completion."""
-    return _create(messages, temperature, max_tokens, stream=False, json_mode=json_mode)
-
-
 def _stream_answer(messages: List[Dict], temperature: float,
                    max_tokens: int) -> Generator[str, None, None]:
     """
@@ -131,6 +103,12 @@ def _stream_answer(messages: List[Dict], temperature: float,
         for piece in _iter_llm_stream(_create(messages, temperature, max_tokens, stream=True)):
             produced = True
             yield piece
+    except QuotaExceeded as q:
+        # Do not retry: the allowance is already spent, and the daily cap does
+        # not recover for hours. Tell the user plainly instead of failing quietly.
+        logging.error(f"LLM quota exhausted ({q.scope}).")
+        yield quota_message(q)
+        return
     except Exception as e:
         logging.warning(f"Streaming call failed: {e}")
 
@@ -148,6 +126,9 @@ def _stream_answer(messages: List[Dict], temperature: float,
             yield text
         else:
             logging.error(f"Retry also returned no content (finish_reason={choice.finish_reason}).")
+    except QuotaExceeded as q:
+        logging.error(f"LLM quota exhausted on retry ({q.scope}).")
+        yield quota_message(q)
     except Exception as e:
         logging.error(f"Non-streaming retry failed: {e}")
 
@@ -187,10 +168,42 @@ def _context_char_budget(max_tokens: int, overhead_tokens: int = 400) -> int:
     return max(2000, min(config.MAX_CONTEXT_CHARS, chars))
 
 
+def _chunk_pages(pages: List[Tuple[str, str]]) -> List[Document]:
+    """
+    Split fetched pages into chunks, each carrying its document identity.
+
+    Shared by the web and site paths so both get contextual headers. Without
+    one, a chunk from the middle of the NOVA-C Ester page and a chunk from the
+    middle of the NOVA C page are near-identical text — the cross-encoder is
+    then asked to rank two passages that differ only in words it cannot see,
+    and picks essentially at random. The header is what it ranks on.
+
+    Stripped again in `_build_context_block` before the model reads it.
+    """
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=config.WEB_CHUNK_SIZE, chunk_overlap=config.WEB_CHUNK_OVERLAP)
+    chunks: List[Document] = []
+    for url, text in pages:
+        doc = Document(page_content=text,
+                       metadata={"source": url, "domain": urlparse(url).netloc})
+        for c in splitter.split_documents([doc]):
+            c.page_content = contextualize(c.page_content, url=url)
+            chunks.append(c)
+    return chunks
+
+
 def _build_context_block(docs: List[Document], budget: Optional[int] = None) -> Tuple[str, List[str]]:
     """
     Render chunks into a source-attributed context block within the character
     budget, and return (block, ordered_unique_sources).
+
+    The contextual header written at index time is stripped here — the single
+    point where a chunk becomes model-visible text, so local, web and site
+    paths are all covered by one rule. The header has done its work by this
+    point (it steered the embedding at index time and the cross-encoder at
+    query time); leaving it in would put two differently-formatted bracket
+    lines on one chunk, which is an invitation for the model to copy one into
+    the answer as though it were a citation.
     """
     limit = budget if budget is not None else config.MAX_CONTEXT_CHARS
     lines = []
@@ -198,7 +211,7 @@ def _build_context_block(docs: List[Document], budget: Optional[int] = None) -> 
     used = 0
     for d in docs:
         src = (d.metadata or {}).get("source") or "unknown"
-        text = (d.page_content or "").strip()
+        text = strip_header((d.page_content or "")).strip()
         if not text:
             continue
         text = re.sub(r"\n{3,}", "\n\n", text)[:config.PER_CHUNK_CHARS]
@@ -431,15 +444,42 @@ def _rerank_search_results(query: str, entity: Optional[str],
     # sources when they are available, since "trusted source" is not something
     # relevance scoring can infer.
     trust = np.zeros(len(raw_results), dtype=float)
+    # A domain the operator owns is the definitive source on its own products.
+    # Searching the web for your own catalogue returns resellers and
+    # marketplace listings, which routinely outrank the manufacturer on SEO —
+    # observed live, with marketplace listings cited as sources for a company's
+    # own product. Configured via OWN_DOMAINS; empty unless a deployment sets it.
+    own = np.zeros(len(raw_results), dtype=float)
     for i, r in enumerate(raw_results):
         host = _domain_of(r.get("url") or "")
         if any(host == d or host.endswith("." + d) for d in config.TRUSTED_DOMAINS):
             trust[i] = 1.0
         elif host.endswith(".gov") or ".gov." in host or host.endswith(".edu"):
             trust[i] = 1.0
+        if any(host == d or host.endswith("." + d) for d in config.OWN_DOMAINS):
+            own[i] = 1.0
 
-    final = (0.40 * rank_prior + 0.26 * _normalize(lex) + 0.22 * _normalize(ent)
-             + config.TRUSTED_BOOST * trust - penalty)
+    # Exact product-name preference. A brand's variants all CONTAIN the queried
+    # name — a catalogue may carry "X", "X Ester", "X 1000" and "X Chewable" —
+    # so lexical and entity scoring cannot separate them, and search engines
+    # rank by popularity, not exactness. Observed: a campaign planned for the
+    # wrong variant. Extra qualifier words mean a sibling, not a better match.
+    specificity = np.zeros(len(raw_results), dtype=float)
+    if entity:
+        for i, r in enumerate(raw_results):
+            specificity[i] = name_specificity(entity, r.get("url") or "",
+                                              r.get("title") or "")
+        if float(np.max(specificity)) > 0:
+            logging.info(f"[WEB] Exact-name preference active for {entity!r}")
+
+    final = (0.32 * rank_prior + 0.22 * _normalize(lex) + 0.18 * _normalize(ent)
+             + config.NAME_EXACT_BOOST * specificity
+             + config.TRUSTED_BOOST * trust
+             + config.OWN_DOMAIN_BOOST * own - penalty)
+    # An owned domain is never demoted by the reliability learner: a temporary
+    # fetch failure on your own site is an infrastructure problem to fix, not a
+    # reason to stop citing yourself.
+    final = np.where(own > 0, final + penalty, final)
     order = np.argsort(final)[::-1][:top_k]
 
     dropped = [_domain_of(raw_results[int(i)].get("url") or "")
@@ -502,6 +542,77 @@ def normalize_text(text: str) -> str:
     if not text:
         return text
     return _UNICODE_RE.sub(lambda m: _UNICODE_FIXES[m.group(0)], text)
+
+
+# Some models emit their chain of thought as ordinary answer content. Observed:
+# qwen3.6-27b writes a literal <think> block, and nemotron-3.5-lightning opens
+# with "Here's a thinking process:" followed by numbered deliberation. Both are
+# excluded from the chain, but free-tier model quality shifts week to week, so
+# this is enforced at runtime rather than trusted to the model list.
+_REASONING_OPENERS = (
+    "<think>", "<thinking>", "<reasoning>",
+    "here's a thinking process", "here is a thinking process",
+    "here's my thinking process", "here is my thinking process",
+    "let me think through", "thinking process:", "reasoning process:",
+    "**thinking:**", "**reasoning:**",
+)
+_REASONING_CLOSERS = ("</think>", "</thinking>", "</reasoning>")
+# How much of the answer to hold back while deciding whether it opens with
+# leaked reasoning. Small enough not to be felt, large enough to see the marker.
+_LEAK_PROBE_CHARS = 400
+
+
+def strip_reasoning_preamble(text: str) -> str:
+    """
+    Remove a leaked chain-of-thought preamble from the START of an answer.
+
+    Deliberately conservative: only fires when the text opens with a known
+    marker, so ordinary prose that happens to discuss reasoning is untouched.
+    """
+    if not text:
+        return text
+    head = text[:_LEAK_PROBE_CHARS].lstrip().lower()
+    if not any(head.startswith(m) for m in _REASONING_OPENERS):
+        return text
+
+    # Tagged block: drop everything through the closing tag.
+    low = text.lower()
+    for closer in _REASONING_CLOSERS:
+        idx = low.find(closer)
+        if idx != -1:
+            return text[idx + len(closer):].lstrip()
+
+    # Untagged: the deliberation runs until a blank line followed by real prose.
+    parts = re.split(r"\n\s*\n", text, maxsplit=1)
+    if len(parts) == 2 and parts[1].strip():
+        logging.warning("Stripped a leaked reasoning preamble from the answer.")
+        return parts[1].lstrip()
+    return text
+
+
+def _drop_leaked_reasoning(gen: Generator[str, None, None]) -> Generator[str, None, None]:
+    """
+    Streaming wrapper that buffers just enough of the head to detect leakage.
+
+    Streaming cannot un-send text, so the first _LEAK_PROBE_CHARS characters are
+    held back, inspected, and released either cleaned or intact. The rest passes
+    through untouched.
+    """
+    buf, released = "", False
+    for piece in gen:
+        if released:
+            yield piece
+            continue
+        buf += piece
+        if len(buf) >= _LEAK_PROBE_CHARS:
+            cleaned = strip_reasoning_preamble(buf)
+            released = True
+            if cleaned:
+                yield cleaned
+    if not released and buf:
+        cleaned = strip_reasoning_preamble(buf)
+        if cleaned:
+            yield cleaned
 
 
 def _domain_of(url: str) -> str:
@@ -658,9 +769,10 @@ def _answer_from_general_knowledge(query: str, intent_type: str) -> Generator[st
     produced = False
     # allowed_urls=[] strips every citation: there are no sources to cite.
     for piece in _sanitize_citations(
-        _stream_answer(messages, temperature=0.3,
-                       max_tokens=min(prompts.max_tokens_for(intent_type),
-                                      config.LLM_MAX_TOKENS_DETAILED)),
+        _drop_leaked_reasoning(
+            _stream_answer(messages, temperature=0.3,
+                           max_tokens=min(prompts.max_tokens_for(intent_type),
+                                          config.LLM_MAX_TOKENS_DETAILED))),
         allowed_urls=[],
     ):
         produced = True
@@ -672,7 +784,8 @@ def _answer_from_general_knowledge(query: str, intent_type: str) -> Generator[st
 def _synthesize(query: str, context: List[Document], intent_type: str = "open_question",
                 is_local: bool = False, realtime: bool = False,
                 q_emb: Optional[np.ndarray] = None,
-                stats: Optional[Dict] = None) -> Generator[str, None, None]:
+                stats: Optional[Dict] = None,
+                require_relevance: bool = True) -> Generator[str, None, None]:
     """
     Stream an answer grounded in `context`, shaped by the question type.
 
@@ -701,7 +814,13 @@ def _synthesize(query: str, context: List[Document], intent_type: str = "open_qu
         _fall_back_to_general_knowledge()
         yield from _answer_from_general_knowledge(query, intent_type)
         return
-    if not _context_is_relevant(query, context, q_emb):
+    # require_relevance=False is for content the user explicitly pointed us at.
+    # Asked how to improve engagement on a named site, the cross-encoder scores
+    # its product pages as off-topic — correctly, in that they do not discuss
+    # engagement tactics, but they are precisely the evidence the answer must
+    # describe. Discarding them produced generic advice about a site the
+    # assistant had just successfully read.
+    if require_relevance and not _context_is_relevant(query, context, q_emb):
         _fall_back_to_general_knowledge()
         yield from _answer_from_general_knowledge(query, intent_type)
         return
@@ -733,15 +852,48 @@ def _synthesize(query: str, context: List[Document], intent_type: str = "open_qu
 
     try:
         produced = False
+        written: List[str] = []
         stream = _stream_answer(messages, temperature=0.05 if terse else 0.2,
                                 max_tokens=max_tokens)
-        for piece in _sanitize_citations(stream, allowed_urls=sources):
+        for piece in _sanitize_citations(_drop_leaked_reasoning(stream), allowed_urls=sources):
             produced = True
+            written.append(piece)
             yield piece
         if not produced:
             yield ("I retrieved relevant pages but could not turn them into an answer. "
                    "Please try rephrasing the question.")
             return
+
+        # Check what was actually written against what was actually retrieved.
+        # This is the only safeguard that inspects the finished answer; the rest
+        # all act beforehand, which is how invented ingredients and markets got
+        # through. Free: string matching, no model call.
+        if config.GROUNDING_CHECK_ENABLED:
+            try:
+                # For a question that asked what to ADD or CHANGE, only figures
+                # are checkable. The recommendations are supposed to introduce
+                # words the sources never used — that is the answer, not a
+                # fabrication — and checking terms scored a good, specific
+                # page-improvement answer at 33%, flagging "dosage",
+                # "instructions" and "interactive". Invented FIGURES about a
+                # real product stay in scope: invariant 39 does not relax.
+                report = check_grounding(
+                    "".join(written), context_block,
+                    advisory=intent_type in prompts.ADVISORY_INTENTS)
+                if stats is not None:
+                    stats["grounding"] = round(report["ratio"], 2)
+                    stats["unverified"] = report["unsupported"][:10]
+                logging.info(f"Groundedness: {report['ratio']:.0%} "
+                             f"({len(report['supported'])}/{report['total']} claims "
+                             f"found in sources)")
+                if report["ratio"] < config.GROUNDING_MIN_RATIO:
+                    note = grounding_note(report)
+                    if note:
+                        written.append(note)
+                        yield note
+            except Exception as e:
+                logging.debug(f"Grounding check failed: {e}")
+
         if not is_local and sources:
             yield _sources_block(sources)
     except Exception as e:
@@ -789,7 +941,7 @@ def synthesize_smart_fact_answer(query: str, attribute: str, extraction: dict,
         allowed = [source_url] if isinstance(source_url, str) and source_url.startswith("http") else []
         stream = _stream_answer([{"role": "system", "content": system}],
                                 temperature=0.0, max_tokens=config.LLM_MAX_TOKENS_FACTUAL)
-        for piece in _sanitize_citations(stream, allowed_urls=allowed):
+        for piece in _sanitize_citations(_drop_leaked_reasoning(stream), allowed_urls=allowed):
             produced = True
             yield piece
         if not produced:
@@ -883,6 +1035,18 @@ def _build_search_query(query: str, intent: dict) -> str:
                 term = mapped
                 break
         return f'"{entity}" {term}'
+    # A task request must be grounded in facts about its SUBJECT, so research the
+    # subject rather than the task. Searching "digital marketing campaign plan for
+    # Zyntrix 400" returned LinkedIn profiles and academic papers; searching
+    # "Zyntrix 400 Vitalis Health" returns the manufacturer's own product page first.
+    # The model is told this too, but it got it wrong on exactly this query, so
+    # the deterministic path wins.
+    if intent.get("intent_type") == "task_request":
+        subject = subject_of_task(query, entity)
+        if subject and len(subject) >= 3:
+            logging.info(f"[WEB] task_request -> researching subject: {subject!r}")
+            return subject
+
     candidate = intent.get("search_query")
     if isinstance(candidate, str) and candidate.strip():
         return candidate.strip()
@@ -967,14 +1131,126 @@ def _fetch_and_chunk(results: List[Dict]) -> Tuple[List[Document], List[Dict]]:
     got = {u for u, _ in pages}
     failed = [r for r in attempted if r.get("url") not in got]
 
-    splitter = RecursiveCharacterTextSplitter(chunk_size=1500, chunk_overlap=200)
-    chunks: List[Document] = []
-    for url, text in pages:
-        doc = Document(page_content=text, metadata={"source": url, "domain": urlparse(url).netloc})
-        chunks.extend(splitter.split_documents([doc]))
+    chunks = _chunk_pages(pages)
 
     logging.info(f"[WEB] Read {len(pages)}/{len(attempted)} pages -> {len(chunks)} chunks.")
     return chunks, failed
+
+
+def site_answer(query: str, urls: List[str], intent: dict, q_emb: np.ndarray,
+                stats: Optional[Dict] = None) -> Generator[str, None, None]:
+    """
+    Answer from a site the user named in the question.
+
+    A URL in the question means "read this", not "search for this". Sending it
+    to Google returns pages *about* the domain, or nothing, and the assistant
+    then answers from general knowledge having never opened the site — which is
+    exactly what happened when asked how to improve engagement on a site whose
+    address was given in the question.
+
+    When the question concerns the whole site, the sitemap supplies the other
+    pages: the homepage alone cannot say what a company sells or how its
+    catalogue is organised.
+    """
+    targets = list(urls)
+    if asks_about_whole_site(query) or intent.get("intent_type") in OPEN_INTENTS:
+        try:
+            discovered = discover_site_urls(urls[0], limit=config.SITE_DISCOVER_LIMIT)
+            for u in discovered:
+                if u not in targets:
+                    targets.append(u)
+            logging.info(f"[SITE] {len(discovered)} page(s) discovered for {urls[0]}")
+        except Exception as e:
+            logging.warning(f"[SITE] Discovery failed: {e}")
+
+    targets = targets[:config.SITE_CRAWL_PAGES]
+    logging.info(f"[SITE] Reading {len(targets)} page(s).")
+
+    report: Dict[str, str] = {}
+    pages = fetch_pages_parallel(targets, timeout=config.WEB_FETCH_TIMEOUT,
+                                 min_pages=len(targets), report=report)
+    for url, state in report.items():
+        if state != "skipped":
+            try:
+                record_domain_result(_domain_of(url), state == "ok")
+            except Exception:
+                pass
+
+    if not pages:
+        host = _domain_of(urls[0])
+        yield (f"I could not read **{host}**. The address may be wrong, the site may be "
+               f"unreachable, or it may block automated access. Please check the URL, or "
+               f"paste the page content here and I will work from that.")
+        return
+
+    chunks = _dedupe_docs(_chunk_pages(pages))
+    logging.info(f"[SITE] Read {len(pages)}/{len(targets)} page(s) -> {len(chunks)} chunks.")
+
+    try:
+        ranked = combined_rerank(query, q_emb, chunks, use_cross_encoder=USE_CROSS_ENCODER)
+        if len(ranked) > config.MAX_CONTEXT_CHUNKS:
+            ranked = mmr_diverse(ranked[:config.MMR_POOL],
+                                 k=config.MAX_CONTEXT_CHUNKS,
+                                 lambda_mult=config.MMR_DIVERSITY)
+    except Exception as e:
+        logging.warning(f"[SITE] Rerank failed: {e}")
+        ranked = chunks
+    context = ranked[:config.MAX_CONTEXT_CHUNKS]
+
+    if stats is not None:
+        stats["route"] = "site"
+        stats["sources"] = _unique_sources(context)
+        stats["pages_read"] = len(pages)
+
+    intent_type = intent.get("intent_type") or "open_question"
+    if stats is not None:
+        stats["intent"] = intent_type
+    # The site content IS the evidence here, so the relevance gate is bypassed.
+    yield from _synthesize(query, context, intent_type=intent_type,
+                           is_local=False, realtime=False, q_emb=q_emb, stats=stats,
+                           require_relevance=False)
+
+
+# Intents whose answer is a single short fact. Only these can possibly be
+# satisfied by a ~160-character search snippet.
+_SNIPPET_ELIGIBLE_INTENTS = {"attribute_lookup", "fact_lookup"}
+
+# Wording that guarantees a snippet cannot be enough, whatever the intent says:
+# each of these needs figures, several items, or reasoning over a whole page.
+_NEEDS_DEPTH_RE = re.compile(
+    r"\b(?:compare|versus|\bvs\b|difference|list|top\s+\d+|best|ranking|rank|"
+    r"how\s+(?:do|to|can|should)|why|explain|analy[sz]e|review|audit|plan|"
+    r"strategy|campaign|steps|guide|pros\s+and\s+cons|breakdown|all\s+the)\b",
+    re.IGNORECASE,
+)
+
+
+def _subject_hint(query: str) -> str:
+    """A short label for what is being asked, when no attribute was parsed."""
+    words = [w for w in re.split(r"\W+", query or "") if len(w) > 2]
+    return " ".join(words[:6]) or "answer"
+
+
+def _snippets_may_suffice(query: str, intent: dict) -> bool:
+    """
+    Could a search snippet plausibly hold the whole answer?
+
+    Conservative on purpose. A wrong "yes" only costs a cheap extractor call
+    that then fails its own verbatim check and falls through to the full read;
+    a wrong "no" costs the user 12-30 seconds on every simple question.
+    """
+    if not config.SNIPPET_FIRST_ENABLED:
+        return False
+    if intent.get("intent_type") not in _SNIPPET_ELIGIBLE_INTENTS:
+        return False
+    if intent.get("requires_realtime"):
+        # Prices and rankings move; a cached snippet may be stale.
+        return False
+    if _NEEDS_DEPTH_RE.search(query or ""):
+        return False
+    if len((query or "").split()) > config.SNIPPET_MAX_QUERY_WORDS:
+        return False
+    return True
 
 
 def web_answer(query: str, intent: dict, q_emb: np.ndarray,
@@ -1013,6 +1289,48 @@ def web_answer(query: str, intent: dict, q_emb: np.ndarray,
     if not raw_results:
         yield f"I searched the web for '{search_q}' but did not find any usable results."
         return
+
+    # --- Snippet-first shortcut for narrow factual questions -------------
+    # Reading five pages costs 12-30s. For "who is the CEO of X" the answer is
+    # usually sitting in the search snippet already, and scraping to confirm what
+    # we can already see is waste the user feels on every question.
+    #
+    # This is safe ONLY because it is verified, not assumed. Snippet-only
+    # synthesis was this project's original quality bug — 160 characters is not
+    # enough to write from. The shortcut therefore runs the strict extractor,
+    # which must quote its evidence VERBATIM from the snippet text; if the value
+    # is not literally there, the extractor returns found=false and we fall
+    # through to the full read. A shortcut that could invent would be worse than
+    # no shortcut.
+    if _snippets_may_suffice(query, intent):
+        snippet_docs = [
+            Document(page_content=f"{r.get('title') or ''}\n{r.get('snippet') or ''}".strip(),
+                     metadata={"source": r["url"]})
+            for r in raw_results[:config.SNIPPET_CANDIDATES]
+            if r.get("url") and (r.get("snippet") or r.get("title"))
+        ]
+        if snippet_docs:
+            t_snip = time.time()
+            extraction = None
+            try:
+                extraction = _llm_extractor_pass(query, intent.get("entity"),
+                                                 intent.get("attribute") or _subject_hint(query),
+                                                 snippet_docs)
+            except Exception as e:
+                logging.debug(f"[WEB] Snippet extraction failed: {e}")
+
+            if extraction and extraction.get("found"):
+                src = extraction.get("source_url")
+                logging.info(f"[WEB] Answered from search snippets in "
+                             f"{time.time() - t_snip:.1f}s — no page fetch needed.")
+                if stats is not None:
+                    stats["route"] = "snippet"
+                    stats["sources"] = [src] if isinstance(src, str) and src.startswith("http") else []
+                    stats["pages_read"] = 0
+                yield from synthesize_smart_fact_answer(
+                    query, intent.get("attribute") or "answer", extraction, is_local=False)
+                return
+            logging.info("[WEB] Snippets did not contain a verifiable answer; reading pages.")
 
     # Rank the whole result set, not just the first batch: _fetch_and_chunk may
     # need a second wave when the top pages block automated access.
@@ -1062,6 +1380,24 @@ def web_answer(query: str, intent: dict, q_emb: np.ndarray,
     if stats is not None:
         stats["sources"] = _unique_sources(context)
 
+    # Near-name siblings are a trust problem, not a ranking detail: answering
+    # about NOVA-C Ester when NOVA C was asked for is wrong in a way the reader
+    # cannot see. Name the alternatives so they can redirect.
+    entity_for_variants = intent.get("entity")
+    if entity_for_variants:
+        siblings = variant_names(
+            entity_for_variants,
+            [((d.metadata or {}).get("source", ""), (d.metadata or {}).get("title", ""))
+             for d in context]
+        ) or variant_names(
+            entity_for_variants,
+            [(r.get("url") or "", r.get("title") or "") for r in ranked[:8]]
+        )
+        if siblings:
+            listed = ", ".join(f"**{v.split(':')[0].strip()}**" for v in siblings[:4])
+            yield (f"*Note: this brand also has {listed}. The answer below is about "
+                   f"**{entity_for_variants}** — tell me if you meant one of the others.*\n\n")
+
     intent_type = intent.get("intent_type")
     entity, attribute = intent.get("entity"), intent.get("attribute")
 
@@ -1082,6 +1418,232 @@ def web_answer(query: str, intent: dict, q_emb: np.ndarray,
 # -------------------------
 # Main entry point
 # -------------------------
+def _lexical_candidates(terms: List[str], limit: int) -> List[Document]:
+    """
+    Documents containing the query's distinctive terms VERBATIM.
+
+    The second retrieval channel. Chroma's `$contains` is an exact substring
+    filter over stored text, which is precisely the signal a dense vector
+    cannot represent: "zyntrix" either appears on the page or it does not.
+
+    Ordered by term count — a chunk matching every distinctive term outranks
+    one matching a single term — because `$contains` is a filter, not a ranker,
+    and returns matches in insertion order otherwise.
+
+    Degrades to [] on any failure. This is an ADDITIVE channel: losing it costs
+    recall, never correctness, so it must never be able to break a query.
+    """
+    if not terms:
+        return []
+    try:
+        collection = chroma._collection
+    except Exception:
+        return []
+
+    # Scan wider than we return: the hit COUNT per term is a free document-
+    # frequency estimate, and it is only informative while under the cap.
+    probe = max(limit * 3, 60)
+
+    pools: Dict[str, List[Tuple[str, dict]]] = {}
+    for term in terms:
+        # `$contains` matches bytes and does not fold case, so a lowercased
+        # query token never matches the capitalised text it is looking for.
+        # Ask about every plausible spelling in one filter.
+        variants = casing_variants(term)
+        where = ({"$contains": variants[0]} if len(variants) == 1
+                 else {"$or": [{"$contains": v} for v in variants]})
+        try:
+            got = collection.get(
+                where_document=where,
+                include=["documents", "metadatas"],
+                limit=probe,
+            )
+        except Exception as e:
+            logging.debug(f"[HYBRID] $contains failed for {term!r}: {e}")
+            continue
+        # `$contains` is a raw SUBSTRING filter, so it matched "nat" inside
+        # "natural" and "liver" inside "delivers". Re-check on a word boundary
+        # before anything is allowed into the pool.
+        pools[term] = [
+            (text, meta or {})
+            for text, meta in zip(got.get("documents") or [],
+                                  got.get("metadatas") or [])
+            if text and contains_term(text, term)
+        ]
+
+    # A term with no hits at all means the thing the user named is simply not
+    # in this corpus, and the lexical channel must then return NOTHING rather
+    # than fall back to whatever generic term did match. Measured live: for
+    # "Hepalin Forte liver" the corpus held no "hepalin" and no "forte", so the
+    # channel keyed on "liver" alone and contributed three protein-metabolism
+    # papers — actively worse than returning nothing, because RRF then promotes
+    # them and they dilute the off-topic gate that would have sent the query to
+    # the web. The dense channel is what provides recall here; this one is the
+    # precision channel and should stay silent when it has nothing to say.
+    missing = [t for t in terms if not pools.get(t)]
+    if missing:
+        logging.info(f"[HYBRID] {missing} absent from the corpus; lexical channel silent.")
+        return []
+
+    # --- Which terms actually discriminate? Ask the corpus, not a word list. -
+    # No fixed list can answer this, because it is not a property of the
+    # language: "supplement" is filler in a pharmacy catalogue and a strong key
+    # in a news corpus. The hit counts just measured ARE document frequency, so
+    # the loaded data itself says which terms are too widespread to require —
+    # dynamically, for any corpus, with nothing to configure per deployment.
+    try:
+        total = collection.count() or 0
+    except Exception:
+        total = 0
+
+    # Hitting the probe cap means df is at least `probe` and unmeasured; either
+    # way the term is too widespread to be worth requiring.
+    common = {t for t, docs in pools.items()
+              if len(docs) >= probe
+              or (total and len(docs) / total > config.LEXICAL_MAX_DF)}
+
+    discriminating = {t: d for t, d in pools.items() if t not in common}
+    if not discriminating:
+        # Every term is everywhere. There is no name to key on, so this is a
+        # topical question, which is exactly what the dense channel is for.
+        logging.info(f"[HYBRID] all of {sorted(common)} are corpus-wide; dense only.")
+        return []
+    if common:
+        logging.info(f"[HYBRID] {sorted(common)} too common in this corpus to be a key.")
+
+    # The rarest term is the discriminating one, and the hit counts say which
+    # it is — document frequency, for free, no index to maintain. Requiring it
+    # is what stops a chunk that merely contains the common word from entering
+    # the pool: for "Nova C vitamin" the channel returned PubMed abstracts
+    # matching "vitamin" alone, and RRF promoted them to the top three. This
+    # channel exists to find the NAMED thing; a hit that misses the name is not
+    # a hit. Corpus-wide terms still count toward ranking below, just not
+    # toward admission.
+    primary = min(discriminating, key=lambda t: len(discriminating[t]))
+    others = [t for t in discriminating if t != primary]
+    logging.debug(
+        f"[HYBRID] df: { {t: len(d) for t, d in pools.items()} } -> primary={primary!r}")
+
+    # AND-semantics, not OR: a chunk must contain EVERY distinctive term.
+    # One short token is not evidence — "nat" appears as a whole word
+    # throughout PubMed reference lists ("Nova Commun", "Nat Rev Endocrinol"),
+    # so an OR pool pulled 16 unrelated abstracts in for "Nova C vitamin" and
+    # RRF put them first. Co-occurrence of every term is what makes a lexical
+    # hit mean something. Strict on purpose: dense retrieval already supplies
+    # recall, so this channel is free to trade it away for precision.
+    hits: Dict[str, Tuple[Document, int]] = {}
+    for text, meta in pools[primary]:
+        key = text[:200]
+        if key in hits:
+            continue
+        if not all(contains_term(text, t) for t in others):
+            continue
+        hits[key] = (Document(page_content=text, metadata=meta), len(terms))
+
+    ranked = sorted(hits.values(), key=lambda p: -p[1])
+    return [doc for doc, _ in ranked[:limit]]
+
+
+def _hybrid_retrieve(query: str, q_emb, entity: Optional[str] = None
+                     ) -> Tuple[List[Document], List[float], float]:
+    """
+    Dense + lexical retrieval, fused by Reciprocal Rank Fusion.
+
+    Returns (documents, dense_similarities, top_similarity) so the caller's
+    routing logic keeps working unchanged — `top_sim` still means "how good was
+    the best DENSE match", which is what `BEST_SCORE_WEAK` was calibrated
+    against. Fusion changes the ORDER and the membership of the candidate pool,
+    not the routing threshold; conflating the two would silently re-tune a
+    threshold that has a measured justification behind it.
+
+    Documents found only by the lexical channel carry a dense similarity of 0.0.
+    That is honest — no vector comparison was made — and harmless, because the
+    cross-encoder reranks the pool afterwards and is the actual quality filter
+    (invariant 25).
+    """
+    dense: List[Document] = []
+    dense_sims: List[float] = []
+    try:
+        results = chroma.similarity_search_by_vector_with_relevance_scores(
+            q_emb[0].tolist(), k=config.LOCAL_RETRIEVAL_K
+        )
+        dense = [doc for doc, _ in results]
+        # Chroma gives squared-L2 distances; convert before any threshold check.
+        dense_sims = [distance_to_similarity(score) for _, score in results]
+    except Exception as e:
+        logging.warning(f"Local retrieval failed: {e}")
+
+    top_sim = max(dense_sims) if dense_sims else 0.0
+
+    if not config.HYBRID_RETRIEVAL:
+        return dense, dense_sims, top_sim
+
+    terms = lexical_query_terms(query, entity=entity,
+                                limit=config.LEXICAL_QUERY_TERMS)
+    lexical = _lexical_candidates(terms, limit=config.LEXICAL_RETRIEVAL_K)
+    if not lexical:
+        logging.info(f"[HYBRID] lexical channel found nothing for {terms}")
+        return dense, dense_sims, top_sim
+
+    # BM25 ranks the lexical pool properly; `$contains` only filtered it.
+    # Chunks BM25 scores at zero are DROPPED, not kept in their arbitrary
+    # `$contains` order. An earlier version fell back to the unranked pool when
+    # BM25 returned nothing, which handed RRF a list of irrelevant chunks in
+    # insertion order and let it promote them to the top — measured live, the
+    # top three results for "Hepalin Forte liver" became a protein-foods blog.
+    # An empty lexical channel is the correct outcome when nothing matches.
+    try:
+        bm25 = BM25([d.page_content or "" for d in lexical])
+        order = bm25.top_n(query, config.LEXICAL_RETRIEVAL_K)
+        lexical = [lexical[i] for i in order]
+    except Exception as e:
+        logging.debug(f"[HYBRID] BM25 scoring failed: {e}")
+        lexical = []
+
+    if not lexical:
+        logging.info("[HYBRID] lexical channel scored nothing; dense only.")
+        return dense, dense_sims, top_sim
+
+    # Fuse on content, not on object identity: the same chunk arrives as two
+    # distinct Document instances from the two channels, and fusing by identity
+    # would score it twice as two separate documents instead of rewarding the
+    # agreement between channels — the exact opposite of the intent.
+    by_key: Dict[str, Document] = {}
+    sim_by_key: Dict[str, float] = {}
+
+    def key_of(doc: Document) -> str:
+        return (doc.page_content or "")[:200]
+
+    dense_ranking = []
+    for doc, sim in zip(dense, dense_sims):
+        k = key_of(doc)
+        by_key.setdefault(k, doc)
+        sim_by_key[k] = max(sim_by_key.get(k, 0.0), sim)
+        dense_ranking.append(k)
+
+    lexical_ranking = []
+    for doc in lexical:
+        k = key_of(doc)
+        by_key.setdefault(k, doc)
+        sim_by_key.setdefault(k, 0.0)
+        lexical_ranking.append(k)
+
+    fused = reciprocal_rank_fusion(
+        [dense_ranking, lexical_ranking],
+        weights=[config.DENSE_WEIGHT, config.LEXICAL_WEIGHT],
+    )
+
+    docs = [by_key[k] for k, _ in fused if k in by_key]
+    sims = [sim_by_key.get(k, 0.0) for k, _ in fused if k in by_key]
+
+    new = sum(1 for k in lexical_ranking if k not in set(dense_ranking))
+    logging.info(
+        f"[HYBRID] dense={len(dense)} lexical={len(lexical)} "
+        f"(+{new} the vector search missed) terms={terms} -> {len(docs)} fused"
+    )
+    return docs, sims, top_sim
+
+
 def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = None,
                             stats: Optional[Dict] = None) -> Generator[str, None, None]:
     """
@@ -1105,6 +1667,17 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
 
     logging.info(f"[QUERY] {query}")
 
+    # --- Follow-up resolution -------------------------------------------
+    # Done FIRST, before the cache is consulted, because "what about its
+    # dosage?" is not a cache key — the same four words mean something
+    # different in every conversation, so caching or retrieving on them
+    # directly is wrong in both directions.
+    resolved = resolve_followup(query, history=convo_history)
+    if resolved != query:
+        logging.info(f"[FOLLOW-UP] Resolved to: {resolved!r}")
+        s["resolved_query"] = resolved
+        query = resolved
+
     cached = cache_get_answer(query)
     if cached:
         logging.info("Cache hit.")
@@ -1119,12 +1692,38 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
         yield "There was an error processing your question."
         return
 
+    # --- A site named in the question ------------------------------------
+    # Checked before retrieval and before search: the user has told us exactly
+    # where to look, so looking anywhere else is wasted effort and a worse answer.
+    named_urls = extract_urls(query) if config.SITE_MODE_ENABLED else []
+    if named_urls:
+        logging.info(f"[SITE] Question names {len(named_urls)} URL(s); reading directly.")
+        s["route"] = "site"
+        host = _domain_of(named_urls[0])
+        yield f"*Reading {host} directly.*\n\n"
+        parts: List[str] = []
+        try:
+            for piece in site_answer(query, named_urls, intent_for_site(query, convo_history),
+                                     q_emb, stats=s):
+                parts.append(piece)
+                yield piece
+        except Exception as e:
+            logging.exception(f"Site read failed: {e}")
+            yield "Something went wrong while reading that site. Please try again."
+            return
+        s["elapsed"] = time.time() - t_start
+        _maybe_cache(query, parts)
+        return
+
     # --- Verified answer memory -----------------------------------------
     # An answer a human approved for an equivalent question beats anything we
     # can re-derive, and costs nothing. Checked before retrieval, intent
     # detection or any API call.
     try:
-        curated = feedback.find_curated_answer(q_emb)
+        # `query` is required, not optional: without it the subject check
+        # cannot run and a structurally identical question about a different
+        # product collects the wrong approved answer, before any retrieval.
+        curated = feedback.find_curated_answer(q_emb, query=query)
     except Exception as e:
         logging.debug(f"Curated lookup failed: {e}")
         curated = None
@@ -1140,20 +1739,8 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
             yield _sources_block(curated_sources)
         return
 
-    # --- Local retrieval -------------------------------------------------
-    candidates: List[Document] = []
-    sims: List[float] = []
-    try:
-        results = chroma.similarity_search_by_vector_with_relevance_scores(
-            q_emb[0].tolist(), k=config.LOCAL_RETRIEVAL_K
-        )
-        candidates = [doc for doc, _ in results]
-        # Chroma gives squared-L2 distances; convert before any threshold check.
-        sims = [distance_to_similarity(score) for _, score in results]
-    except Exception as e:
-        logging.warning(f"Local retrieval failed: {e}")
-
-    top_sim = max(sims) if sims else 0.0
+    # --- Local retrieval (hybrid: dense + lexical, fused by RRF) ---------
+    candidates, sims, top_sim = _hybrid_retrieve(query, q_emb)
     s["top_sim"] = round(float(top_sim), 3)
     logging.info(f"Local top similarity = {top_sim:.3f} over {len(candidates)} candidates")
 
@@ -1168,6 +1755,22 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
     intent_type = intent.get("intent_type")
     s.update({"intent": intent_type, "entity": entity, "attribute": attribute})
     logging.info(f"Intent: entity={entity!r} attribute={attribute!r} type={intent_type!r}")
+
+    # --- Ask rather than guess -------------------------------------------
+    # Only where guessing is genuinely worse than asking: the user wants
+    # something produced or recommended and there is no subject anywhere — not
+    # in the intent, not a URL, not a capitalised name, and nothing on topic in
+    # the corpus. Answering that would be a generic checklist dressed up as
+    # advice. Deliberately rare: a clarifying question the user could have been
+    # spared reads as evasion, so with any subject in hand we answer and state
+    # the assumption instead.
+    ask = clarifying_question(query, intent_type, entity,
+                              has_context=bool(candidates) and top_sim >= config.BEST_SCORE_WEAK)
+    if ask:
+        logging.info("Asking a clarifying question instead of guessing.")
+        s.update({"route": "clarify", "elapsed": time.time() - t_start})
+        yield ask
+        return
 
     # --- Knowledge graph -------------------------------------------------
     kg_doc, kg_direct = None, None
@@ -1208,22 +1811,28 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
 
     answer_parts: List[str] = []
 
-    if go_web:
+    def _run_web(reason: str):
+        """
+        The live-web branch, as a generator so the local path can fall through
+        to it when its own retrieval turns out to be off topic.
+        """
         s["route"] = "web"
-        reason = ("no strong local match" if local_is_weak else
-                  "local matches were off-topic" if is_lexically_weak else
-                  "this needs current information")
         yield f"*Searching the web — {reason}.*\n\n"
-
-        # Queue the query so the offline indexer can back-fill the local KB.
+        # Queue the query so the offline indexer can back-fill the local KB and
+        # the same question is answered locally next time.
         try:
             with open(config.INDEXING_QUEUE_FILE, "a", encoding="utf-8") as f:
                 f.write(f"{intent.get('search_query') or query}\n")
         except Exception as e:
             logging.debug(f"Failed to enqueue for indexing: {e}")
+        yield from web_answer(query, intent, q_emb, stats=s)
 
+    if go_web:
+        reason = ("no strong local match" if local_is_weak else
+                  "local matches were off-topic" if is_lexically_weak else
+                  "this needs current information")
         try:
-            for piece in web_answer(query, intent, q_emb, stats=s):
+            for piece in _run_web(reason):
                 answer_parts.append(piece)
                 yield piece
         except Exception as e:
@@ -1257,9 +1866,28 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
             context = candidates[:config.MAX_CONTEXT_CHUNKS]
 
     context = _dedupe_docs(context)
-    if not context:
-        yield "My knowledge base does not contain information on this."
+
+    # The local corpus matched numerically but may still be about something else
+    # entirely. When it is, the WEB is the next place to look — falling straight
+    # through to unsourced general knowledge skips the one source that actually
+    # has the answer. Observed: asked to plan a campaign for "Zyntrix 400 of Mega
+    # We Care", local retrieval scored 0.648, the gate correctly rejected it, and
+    # the assistant invented the product rather than searching for it — while the
+    # manufacturer's own product page was the first hit for "Zyntrix 400 Vitalis Health".
+    if not context or not _context_is_relevant(query, context, q_emb):
+        logging.info("Local context is off topic; searching the web instead.")
+        try:
+            for piece in _run_web("nothing on topic in the knowledge base"):
+                answer_parts.append(piece)
+                yield piece
+        except Exception as e:
+            logging.exception(f"Web fallback failed: {e}")
+            yield "Something went wrong during the web search. Please try again."
+            return
+        s["elapsed"] = time.time() - t_start
+        _maybe_cache(query, answer_parts)
         return
+
     s["sources"] = _unique_sources(context)
     s["pages_read"] = len(s["sources"])
 
@@ -1298,8 +1926,32 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
 _FAILURE_MARKERS = (
     "could not find", "could not read", "did not find", "went wrong",
     "an error occurred", "ran into an error", "search failed",
-    "does not contain", "not configured", "please try again",
+    # Both numbers, and the other shapes a "no answer here" reply takes. The
+    # singular alone was listed, so "the provided sources do NOT contain any
+    # specific UI design principles" was cached for 24h as though it were a
+    # real answer — and then served instantly on every repeat of the question,
+    # hiding the underlying retrieval bug behind a fast, confident non-answer.
+    "does not contain", "do not contain", "don't contain", "doesn't contain",
+    "not contain any", "no specific", "not listed in", "not mentioned in",
+    "not found in the", "not detailed in", "no information about",
+    "not configured", "please try again",
+    # Quota refusals are transient by definition. Caching one for 24h would keep
+    # serving "daily limit reached" long after the limit had reset. Keep these in
+    # step with llm.quota_message — test_quota_messages_stay_out_of_the_answer_cache
+    # fails if the wording drifts out of range, which it already did once.
+    "usage limit reached", "too many requests", "temporarily unavailable",
+    "daily allowance", "every available model",
 )
+
+
+def intent_for_site(query: str, convo_history) -> dict:
+    """Intent for a site question, degrading to a safe default if parsing fails."""
+    try:
+        return detect_intent_full(query, convo_history=convo_history)
+    except Exception as e:
+        logging.warning(f"Intent detection failed: {e}")
+        return {"entity": None, "attribute": None, "intent_type": "open_question",
+                "topic": None, "requires_realtime": False, "search_query": query}
 
 
 def _maybe_cache(query: str, parts: List[str]) -> None:

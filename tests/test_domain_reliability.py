@@ -119,11 +119,56 @@ def test_disabled_cache_reports_nothing(tmp_path, monkeypatch):
 # ---------------------------------------------------------------
 # Trusted-source configuration
 # ---------------------------------------------------------------
-def test_trusted_domains_cover_regulators_and_primary_sources():
+def test_trusted_defaults_are_domain_neutral():
+    """
+    The shipped defaults must not presume a sector or a country: this is a
+    product, not one client's deployment. News wires and public health bodies
+    are a reasonable starting set for anyone; regulators for a specific market
+    belong in EXTRA_TRUSTED_DOMAINS.
+    """
     import config
-    for d in ("sebi.gov.in", "rbi.org.in", "nseindia.com", "who.int",
-              "ncbi.nlm.nih.gov", "reuters.com"):
+    for d in ("reuters.com", "apnews.com", "who.int", "ncbi.nlm.nih.gov"):
         assert d in config.TRUSTED_DOMAINS
+
+
+def test_trusted_domains_can_be_replaced_and_extended(monkeypatch):
+    """A deployment states its own authorities without editing the product."""
+    import importlib
+    import config as config_mod
+
+    monkeypatch.setenv("TRUSTED_DOMAINS", "sec.gov, https://www.example-regulator.org/")
+    monkeypatch.setenv("EXTRA_TRUSTED_DOMAINS", "sector-body.org")
+    reloaded = importlib.reload(config_mod)
+    try:
+        assert reloaded.TRUSTED_DOMAINS == {"sec.gov", "example-regulator.org",
+                                            "sector-body.org"}
+        # Scheme and www are tolerated, because people paste URLs.
+        assert "www.example-regulator.org" not in reloaded.TRUSTED_DOMAINS
+    finally:
+        monkeypatch.delenv("TRUSTED_DOMAINS")
+        monkeypatch.delenv("EXTRA_TRUSTED_DOMAINS")
+        importlib.reload(config_mod)
+
+
+def test_own_domains_are_empty_by_default_and_count_as_trusted(monkeypatch):
+    """
+    The product cannot know whose deployment it is, so OWN_DOMAINS ships empty.
+    When set, an owned domain is authoritative about its own products — search
+    otherwise returns resellers and marketplace listings for your own catalogue.
+    """
+    import importlib
+    import config as config_mod
+
+    assert config_mod.OWN_DOMAINS == set()
+
+    monkeypatch.setenv("OWN_DOMAINS", "example.com,shop.example.com")
+    reloaded = importlib.reload(config_mod)
+    try:
+        assert reloaded.OWN_DOMAINS == {"example.com", "shop.example.com"}
+        assert reloaded.OWN_DOMAINS <= reloaded.TRUSTED_DOMAINS
+    finally:
+        monkeypatch.delenv("OWN_DOMAINS")
+        importlib.reload(config_mod)
 
 
 def test_trusted_boost_is_bounded():

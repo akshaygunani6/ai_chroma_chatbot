@@ -11,7 +11,8 @@
 
 # --- LLM / embeddings ---
 groq>=0.11,<1.0
-openai>=1.40,<2.0                  # only used when LLM_CONFIG/EMBEDDING_CONFIG provider == "openai"
+openai>=1.40,<2.0                  # OpenAI-compatible clients: OpenRouter fallback models,
+                                   # and the 'openai' provider option in config
 sentence-transformers>=3.0,<5.0
 torch>=2.2,<3.0
 
@@ -31,6 +32,13 @@ spacy>=3.7,<4.0
 
 # --- Scraping / search ---
 httpx[http2]>=0.27,<1.0
+# Brotli decoding. Most CDNs prefer `br`, and WITHOUT this httpx cannot decode
+# those responses — it returns the raw compressed bytes as text, which parses to
+# zero content. That failure is silent: HTTP 200, plausible byte count, empty
+# page. utils._supported_encodings() only advertises what is installed, so the
+# pipeline stays correct without this; installing it just means fewer bytes on
+# the wire and access to servers that strongly prefer Brotli.
+brotli>=1.1
 requests>=2.31,<3.0
 beautifulsoup4>=4.12,<5.0
 lxml[html_clean]>=5.2,<7.0

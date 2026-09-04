@@ -82,8 +82,48 @@ _SHAPES = {
         "- Note prerequisites before step 1 and common pitfalls inline where they apply.",
         1800,
     ),
+    "advice_request": (
+        "SHAPE — Recommendations:\n"
+        "- Open with ONE sentence on what the page or subject does TODAY, drawn from "
+        "the context. Name what is actually there. This proves the advice is about "
+        "THIS thing and not a generic checklist.\n"
+        "- Then give 4-7 concrete recommendations, each as a bolded short title "
+        "followed by two or three sentences. For every one: what to add or change, "
+        "where it goes, and what it gets you.\n"
+        "- Anchor each recommendation to something observable in the context — an "
+        "existing section, a claim on the page, a gap you can point to.\n"
+        "- Be specific enough to act on. 'Add a quiz' is not advice; 'add a 4-question "
+        "symptom self-check above the fold, email-gated at the result, which captures "
+        "an address plus a self-declared need' is.\n"
+        "- Never invent a fact about the subject to justify a recommendation. What it "
+        "is, contains, treats or claims comes from the context only.\n"
+        "- Where you assume a number — a target, a budget, a timeline — write "
+        "'(assumption)' next to it.\n"
+        "- End with 'Start here:' and the two changes with the best effort-to-value "
+        "ratio, in order.\n"
+        "- Do NOT say the sources lack the recommendations. They are not supposed to "
+        "contain them; you were asked for your judgement.",
+        2400,
+    ),
     "task_request": (
         "SHAPE — Deliverable:\n"
+        "- FACTS ABOUT THE SUBJECT COME FROM THE CONTEXT, NOT FROM YOU. If the work is "
+        "about a real named product, company, brand or person, every claim about what it "
+        "is, what it does, what it contains, who it is for and where it is sold must be "
+        "supported by the context. Inventing them produces a plan built on a false "
+        "premise, which is worse than no plan: acted on, it costs real money and can "
+        "breach advertising law.\n"
+        "- If the context does not establish what the subject IS, say so in the first "
+        "line, state the single question you need answered, and write the deliverable "
+        "with its subject-specific parts left as clearly marked placeholders. Do not "
+        "invent a category, an audience, a market or a benefit to fill the gap.\n"
+        "- NEVER state or imply a medical use, health benefit, ingredient, dosage, "
+        "clinical result or regulatory approval that is not in the context. For a "
+        "medicine or supplement, claiming an indication it does not have is a "
+        "regulatory violation, not a creative liberty.\n"
+        "- Keep invented NUMBERS clearly separate from established FACTS. Budgets, "
+        "targets and timelines may be proposed as assumptions and must be labelled as "
+        "such; product attributes and market claims may not be assumed at all.\n"
         "- The user wants the thing PRODUCED, not described. Do not explain what you "
         "are about to do, do not list what such a thing usually contains, and do not "
         "stop to ask clarifying questions. Produce it.\n"
@@ -122,6 +162,49 @@ def max_tokens_for(intent_type: Optional[str]) -> int:
 # ---------------------------------------------------------------
 # Shared rule blocks
 # ---------------------------------------------------------------
+# Intents where the retrieved pages are the SITUATION, not the answer.
+#
+# "What can we add to this page so users engage and give us first-party data?"
+# is not a lookup. The page is the thing being advised ON; it will never contain
+# UX principles, because product pages do not discuss their own design. Under
+# the strict rules below the model correctly concluded "the provided sources do
+# not contain information on UI/UX principles" and stopped — obeying the prompt
+# exactly, and answering nothing. Observed live, and infuriating to read,
+# because the question was perfectly clear and perfectly answerable.
+#
+# The grounding contract has to invert for these: read the context to establish
+# what EXISTS today, then bring your own expertise for what to change. Facts
+# about the subject stay bound to the context (invariant 39) — what the product
+# IS may not be invented — but recommendations are precisely what was asked for.
+# `how_to` is deliberately NOT here. "How do I install X" is a lookup wearing a
+# verb: the sources are the answer and inventing steps is dangerous. Genuinely
+# advisory how-tos ("how can we improve engagement") are caught by
+# `scoring.looks_like_advice_request` and reclassified before this is consulted.
+ADVISORY_INTENTS = frozenset({"task_request", "advice_request"})
+
+_ADVISORY_GROUNDING_RULES = (
+    "GROUNDING — the context is the SITUATION, not the answer:\n"
+    "1. The retrieved pages describe what EXISTS today. Read them closely and ground "
+    "every observation about the current state in them — what the page already has, "
+    "what it says, what it is missing. Be specific: name the actual sections, "
+    "wording and elements you can see.\n"
+    "2. The RECOMMENDATIONS are yours. The user asked what to add, change or do; the "
+    "sources were never going to contain that. Bringing your own expertise here is "
+    "the task, not a violation.\n"
+    "3. NEVER answer that the sources do not contain the recommendations. They are not "
+    "supposed to. Refusing on those grounds answers nothing and wastes the reader's "
+    "time — if you can see the page, you have everything you need.\n"
+    "4. FACTS about the subject still come from the context. What the product is, "
+    "contains, treats, costs or claims must be supported — never invent an "
+    "indication, ingredient, approval or audience to justify a recommendation.\n"
+    "5. Tie each recommendation to something you actually observed on the page, so "
+    "the reader can see why it applies HERE rather than to any page.\n"
+    "6. Where a recommendation needs a number the sources do not give — a target, a "
+    "budget, a timeline — propose one and mark it as an assumption.\n"
+    "7. Never describe your own process. No 'based on the context provided', no 'the "
+    "sources indicate'. Give the advice."
+)
+
 _GROUNDING_RULES = (
     "GROUNDING — these override everything else:\n"
     "1. Use ONLY the provided context. No outside knowledge, no assumptions, no filling gaps.\n"
@@ -208,10 +291,14 @@ def answer_system_prompt(intent_type: Optional[str], today: str,
                          is_local: bool = False, has_sources: bool = False,
                          realtime: bool = False) -> str:
     """System prompt for grounded answer synthesis."""
+    advisory = intent_type in ADVISORY_INTENTS
+    role = ("You are a senior practitioner advising on the situation described by the "
+            f"retrieved pages. Today is {today}." if advisory else
+            f"You are a research analyst answering from retrieved sources. Today is {today}.")
     parts = [
-        f"You are a research analyst answering from retrieved sources. Today is {today}.",
+        role,
         "",
-        _GROUNDING_RULES,
+        _ADVISORY_GROUNDING_RULES if advisory else _GROUNDING_RULES,
         "",
         _PREMISE_RULES,
         "",

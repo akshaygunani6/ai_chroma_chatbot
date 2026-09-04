@@ -50,7 +50,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import yaml  # noqa: E402
 
-CASES_FILE = Path(__file__).parent / "cases.yaml"
+# `retrieval` is stdlib+numpy with no project imports, so this costs nothing —
+# no model stack is loaded by importing it.
+from retrieval import recall_at_k, mean_reciprocal_rank  # noqa: E402
+
+# The golden set is DEPLOYMENT data, not product code: the questions that matter
+# are whatever your users actually ask. `cases.yaml` is the shipped example set —
+# keep your own alongside it and point at it, so a product upgrade never
+# overwrites your cases and your client's questions never ship in the product.
+#
+#   python eval/run_eval.py --cases eval/cases.acme.yaml
+#   EVAL_CASES=eval/cases.acme.yaml python eval/run_eval.py
+CASES_FILE = Path(os.getenv("EVAL_CASES") or (Path(__file__).parent / "cases.yaml"))
 
 # Placeholder citations that must never reach a user.
 _PLACEHOLDER_RE = re.compile(r"\[(?:source|citation(?:\s+needed)?|link|ref|\d{1,2})\]"
@@ -171,6 +182,42 @@ def case_checks(answer: str, stats: dict, expect: dict) -> list:
         if len(ranked) >= 3 and ranked != sorted(ranked, reverse=True):
             failures.append(f"ranked values not descending: {ranked}")
 
+    # --- Retrieval quality, measured separately from answer quality ---------
+    # The single most useful diagnostic a RAG system can have. A failing case
+    # says the answer was wrong; these say WHY — whether retrieval never found
+    # the evidence, or found it and generation failed to use it. Those have
+    # completely different fixes, and without the distinction the choice is
+    # guesswork. It is how weeks get spent tuning a reranker for a document
+    # that was never retrieved at all.
+    #
+    # Declare `should_retrieve:` in a case with the URLs that genuinely hold
+    # the answer. Recall@k asks whether they were in the pool; MRR asks whether
+    # they were ranked high enough to survive the context budget — with ~8
+    # chunks fitting under the TPM cap, rank 1 and rank 20 are the difference
+    # between an answer and a shrug.
+    wanted = expect.get("should_retrieve") or []
+    if wanted:
+        got = stats.get("sources") or []
+        k = expect.get("recall_k", len(got) or 1)
+        recall = recall_at_k(got, wanted, k)
+        mrr = mean_reciprocal_rank(got, wanted)
+        stats["recall_at_k"] = round(recall, 3)
+        stats["mrr"] = round(mrr, 3)
+
+        floor = expect.get("min_recall", 1.0)
+        if recall < floor:
+            missed = [w for w in wanted
+                      if not any(_norm(g).startswith(_norm(w)) or
+                                 _norm(w).startswith(_norm(g)) for g in got[:k])]
+            failures.append(
+                f"RETRIEVAL: recall@{k}={recall:.2f} below {floor:.2f} — "
+                f"never retrieved {missed[:2]}. The evidence was not found, so "
+                f"no prompt or reranking change will fix this answer.")
+        elif mrr < expect.get("min_mrr", 0.0):
+            failures.append(
+                f"RETRIEVAL: the right source was found but ranked {int(1/mrr)} "
+                f"(mrr={mrr:.2f}); it may not survive the context budget.")
+
     return failures
 
 
@@ -181,13 +228,22 @@ def main() -> int:
     ap.add_argument("--no-cache", action="store_true", help="bypass the answer cache")
     ap.add_argument("--json", metavar="PATH", help="write a machine-readable report")
     ap.add_argument("--verbose", action="store_true", help="print each full answer")
+    ap.add_argument("--cases", metavar="PATH",
+                    help="golden-set file to run (default eval/cases.yaml, or $EVAL_CASES). "
+                         "Keep your deployment's own questions in a separate file so a "
+                         "product upgrade never overwrites them.")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.WARNING, format="[%(levelname)s] %(message)s")
     for noisy in ("httpx", "httpcore", "urllib3", "sentence_transformers", "chromadb"):
         logging.getLogger(noisy).setLevel(logging.ERROR)
 
-    cases = yaml.safe_load(CASES_FILE.read_text(encoding="utf-8"))
+    cases_file = Path(args.cases) if args.cases else CASES_FILE
+    if not cases_file.exists():
+        print(f"No such case file: {cases_file}")
+        return 1
+    print(f"Cases: {cases_file}")
+    cases = yaml.safe_load(cases_file.read_text(encoding="utf-8")) or []
     if args.only:
         cases = [c for c in cases if args.only in c["id"]]
     if not cases:

@@ -11,6 +11,7 @@ import re
 import os
 import time
 import json as _json
+import datetime as _dt
 import logging
 import threading
 import asyncio
@@ -39,7 +40,13 @@ from scoring import (
     clean_attribute,
     is_time_sensitive,
     detect_country,
-    looks_like_task_request,
+    looks_like_task_request, looks_like_advice_request, clarifying_question,
+    fix_query_year,
+    extract_urls,
+    asks_about_whole_site,
+    subject_of_task,
+    name_specificity,
+    variant_names,
     INTENT_TYPES,
 )
 from factory import (
@@ -56,12 +63,42 @@ from factory import (
 _indexed_urls = set()
 _indexed_urls_lock = threading.Lock()
 
+def _supported_encodings() -> str:
+    """
+    Advertise ONLY the content encodings this interpreter can actually decode.
+
+    Never hardcode this. `Accept-Encoding: gzip, deflate, br` was hardcoded, the
+    `brotli` package was not installed, and httpx therefore could not decode a
+    Brotli response — it handed back the raw compressed bytes as `.text`.
+    Measured live on three unrelated sites: HTTP 200, 41,637 bytes of binary,
+    `clean_html` returned "" because BeautifulSoup finds no tags in binary, all
+    three fetch tiers "failed", and the answer was written from nothing. The
+    only visible symptom was a vague answer, on a query whose sources were
+    perfect. Most CDNs prefer Brotli, so this silently blanked a large fraction
+    of the web.
+
+    Asking for less than the server can give costs a few KB. Asking for
+    something we cannot decode costs the entire page.
+    """
+    encodings = ["gzip", "deflate"]
+    for module, token in (("brotli", "br"), ("brotlicffi", "br"),
+                          ("zstandard", "zstd")):
+        if token in encodings:
+            continue
+        try:
+            __import__(module)
+            encodings.append(token)
+        except ImportError:
+            pass
+    return ", ".join(encodings)
+
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
-    "Accept-Encoding": "gzip, deflate, br",
+    "Accept-Encoding": _supported_encodings(),
 }
 
 # -------------------------
@@ -390,6 +427,22 @@ _CHROME_RE = re.compile(
     re.I,
 )
 
+# Structural elements are never site chrome. A class on <body> describes the
+# PAGE; it does not make the page a navigation menu. Observed: `<body
+# class="no-js no-ads no-panels articlepage">` was decomposed as an
+# advertisement, taking 234,833 characters of article with it.
+_NEVER_CHROME = frozenset({"html", "body", "main", "article"})
+
+# "no-ads", "hide-banner", "without-sidebar" are the page saying it does NOT
+# have that thing. Matching them removes exactly the content they promise.
+_NEGATED_CHROME_RE = re.compile(
+    r"(^|[-_ ])(no|not|non|hide|hidden|without|disable[d]?|skip)[-_]"
+    r"(nav|navbar|menu|topbar|header|footer|sidebar|breadcrumb|cookie|consent|"
+    r"banner|advert|ads?|promo|subscribe|newsletter|social|share|related|"
+    r"recommend|widget|toolbar|pagination|modal|popup|drawer|offcanvas)",
+    re.I,
+)
+
 _BOILERPLATE_PHRASES = (
     "cookie", "subscribe", "terms of", "privacy polic", "advertisement",
     "careers", "all rights reserved", "sign up", "log in", "login",
@@ -426,6 +479,25 @@ def _table_to_text(table) -> str:
     return "\n".join(rows)
 
 
+def looks_like_html(text: str) -> bool:
+    """
+    Is this actually markup, or bytes that merely arrived where markup was expected?
+
+    Distinguishes a real page from an undecoded Brotli/zstd body, a PDF, or an
+    image served with a 200. Two independent signals: markup must be present,
+    and the text must be mostly printable — decompression failures produce
+    high-entropy binary, which is what makes them recognisable without knowing
+    the encoding that was used.
+    """
+    if not text:
+        return False
+    head = text[:4000]
+    if "<" not in head or ">" not in head:
+        return False
+    printable = sum(1 for ch in head if ch.isprintable() or ch in "\r\n\t")
+    return printable / len(head) > 0.9
+
+
 def clean_html(html: str) -> str:
     """
     Extract readable content from a page.
@@ -447,6 +519,15 @@ def clean_html(html: str) -> str:
     """
     if not html:
         return ""
+    if not looks_like_html(html):
+        # Undecoded compressed bytes, a PDF, or a binary body served as 200.
+        # Parsing it yields no tags and an empty string, which reads downstream
+        # exactly like "this page had no content" — so the real cause (a
+        # Content-Encoding we could not decode) stayed invisible through three
+        # tiers of fetch escalation. Say so instead.
+        logging.warning("[CLEAN] Response is not HTML (%d chars, no markup); "
+                        "check Content-Encoding support.", len(html))
+        return ""
     try:
         soup = BeautifulSoup(html, "html.parser")
     except Exception:
@@ -460,12 +541,43 @@ def clean_html(html: str) -> str:
             pass
 
     # Remove containers whose id/class/role marks them as site chrome.
+    #
+    # Two guards, both from the same live failure. Smashing Magazine serves
+    # `<body class="no-js no-ads no-panels articlepage">`: the pattern matched
+    # "-ads" inside "no-ads" — a NEGATION, the page declaring it has no ads —
+    # and decomposed the entire body. 234,833 characters of article became "".
+    #
+    #   1. Structural elements are never chrome. A class on <body> or <main>
+    #      describes the page; it does not make the page a menu.
+    #   2. A chrome word preceded by a negation is not a chrome marker.
+    before_chars = len(soup.get_text(" ", strip=True))
     for el in soup.find_all(attrs={"class": True}) + soup.find_all(attrs={"id": True}):
         try:
-            if _CHROME_RE.search(_attr_text(el)):
+            if el.name in _NEVER_CHROME:
+                continue
+            attrs = _attr_text(el)
+            if _CHROME_RE.search(attrs) and not _NEGATED_CHROME_RE.search(attrs):
                 el.decompose()
         except Exception:
             continue
+
+    # Safety net: chrome removal is heuristic, and a heuristic that can delete
+    # a whole page must be able to notice it did. Any pattern precise enough to
+    # be useful will eventually match something structural on some site.
+    after_chars = len(soup.get_text(" ", strip=True))
+    if before_chars > 1000 and after_chars < before_chars * 0.15:
+        logging.warning(
+            "[CLEAN] Chrome removal deleted %d%% of the page; falling back to "
+            "the unstripped document.",
+            round(100 * (1 - after_chars / max(before_chars, 1))))
+        soup = BeautifulSoup(html, "html.parser")
+        for tag in soup(["script", "style", "nav", "footer", "header", "aside",
+                         "form", "noscript", "svg", "button", "select",
+                         "iframe", "template"]):
+            try:
+                tag.decompose()
+            except Exception:
+                pass
 
     root = soup.find("main") or soup.find("article") or soup.body or soup
     if root is None:
@@ -585,20 +697,145 @@ def cosine_sim(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     b_unit = b / b_norms
     return np.dot(a_unit, b_unit.T)
 
+_SITEMAP_LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.IGNORECASE)
+_ROBOTS_SITEMAP_RE = re.compile(r"^\s*sitemap:\s*(\S+)", re.IGNORECASE | re.MULTILINE)
+
+
+def _same_site(url: str, root_host: str) -> bool:
+    try:
+        host = httpx.URL(url).host.lower()
+    except Exception:
+        return False
+    host = host[4:] if host.startswith("www.") else host
+    return host == root_host or host.endswith("." + root_host)
+
+
+def discover_site_urls(base_url: str, limit: int = 12, timeout: float = 12.0) -> List[str]:
+    """
+    Find the main pages of a site, best source first.
+
+    A question about "our website" cannot be answered from the homepage alone —
+    the products, the about page and the contact details all live elsewhere. The
+    site's own sitemap is the cheapest reliable index of what exists, so try:
+
+        robots.txt  ->  Sitemap: lines
+        /sitemap.xml, /sitemap_index.xml, /sitemap-index.xml
+        homepage    ->  same-site links (fallback when there is no sitemap)
+
+    Returns absolute, same-site URLs with the homepage first. Never raises: a
+    site with no sitemap simply yields fewer pages.
+    """
+    try:
+        root = httpx.URL(base_url if "://" in base_url else f"https://{base_url}")
+        origin = f"{root.scheme}://{root.host}"
+        root_host = root.host.lower()
+        root_host = root_host[4:] if root_host.startswith("www.") else root_host
+    except Exception as e:
+        logging.warning(f"[SITE] Bad base URL {base_url!r}: {e}")
+        return []
+
+    found: List[str] = [origin + "/"]
+    sitemaps: List[str] = []
+
+    with httpx.Client(timeout=timeout, headers=HEADERS, follow_redirects=True) as client:
+        try:
+            r = client.get(f"{origin}/robots.txt")
+            if r.status_code == 200:
+                sitemaps += _ROBOTS_SITEMAP_RE.findall(r.text or "")
+        except Exception as e:
+            logging.debug(f"[SITE] robots.txt unavailable: {e}")
+
+        for path in ("/sitemap.xml", "/sitemap_index.xml", "/sitemap-index.xml"):
+            if len(sitemaps) >= 3:
+                break
+            sitemaps.append(origin + path)
+
+        seen_maps = set()
+        # One level of sitemap-index nesting: an index lists child sitemaps,
+        # and the page URLs live in those children.
+        for depth in range(2):
+            next_round: List[str] = []
+            for sm in sitemaps:
+                if sm in seen_maps or len(found) >= limit:
+                    continue
+                seen_maps.add(sm)
+                try:
+                    r = client.get(sm)
+                    if r.status_code != 200 or "<loc" not in (r.text or "").lower():
+                        continue
+                    locs = _SITEMAP_LOC_RE.findall(r.text)
+                    logging.info(f"[SITE] {sm} -> {len(locs)} entries")
+                    for loc in locs:
+                        if loc.lower().endswith(".xml"):
+                            next_round.append(loc)
+                        elif _same_site(loc, root_host) and loc not in found:
+                            found.append(loc)
+                            if len(found) >= limit:
+                                break
+                except Exception as e:
+                    logging.debug(f"[SITE] sitemap {sm} failed: {e}")
+            sitemaps = next_round
+            if not sitemaps or len(found) >= limit:
+                break
+
+        # No sitemap: fall back to same-site links on the homepage.
+        if len(found) <= 1:
+            try:
+                r = client.get(origin + "/")
+                if r.status_code == 200:
+                    soup = BeautifulSoup(r.text or "", "html.parser")
+                    for a in soup.find_all("a", href=True):
+                        href = a["href"].split("#")[0].strip()
+                        if not href or href.startswith(("mailto:", "tel:", "javascript:")):
+                            continue
+                        absolute = str(httpx.URL(origin + "/").join(href))
+                        if _same_site(absolute, root_host) and absolute not in found:
+                            found.append(absolute)
+                            if len(found) >= limit:
+                                break
+                    logging.info(f"[SITE] No sitemap; took {len(found) - 1} homepage links.")
+            except Exception as e:
+                logging.debug(f"[SITE] homepage link scan failed: {e}")
+
+    return found[:limit]
+
+
+def _quiet_connection_reset(loop, context):
+    """
+    Swallow the Windows proactor's post-close socket noise.
+
+    On Windows, when a remote host drops a connection, asyncio's proactor tries
+    to shut down an already-closed socket and reports it through the loop's
+    exception handler:
+
+        _ProactorBasePipeTransport._call_connection_lost
+        ConnectionResetError: [WinError 10054] An existing connection was
+        forcibly closed by the remote host
+
+    Nothing is broken — the fetch already succeeded or already failed and was
+    handled — but an unhandled traceback in the console looks like a crash. We
+    cannot switch to the selector loop instead, because Playwright needs the
+    proactor for subprocess support.
+    """
+    exc = context.get("exception")
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError)):
+        logging.debug(f"Ignoring benign socket teardown: {exc}")
+        return
+    loop.default_exception_handler(context)
+
+
 def _run_async(coro):
     """Run a coroutine from sync code, tolerating an already-running loop."""
+    loop = asyncio.new_event_loop()
     try:
-        return asyncio.run(coro)
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.set_exception_handler(_quiet_connection_reset)
+        return loop.run_until_complete(coro)
+    finally:
         try:
-            asyncio.set_event_loop(loop)
-            return loop.run_until_complete(coro)
-        finally:
-            try:
-                loop.close()
-            except Exception:
-                pass
+            loop.close()
+        except Exception:
+            pass
 
 
 async def _fetch_many_fast_async(urls: List[str], timeout: int) -> List[Tuple[str, str]]:
@@ -946,11 +1183,40 @@ def universal_intent_parse_llm(query: str, convo_history=None) -> Optional[dict]
         '  "how_to"            - procedural instructions the USER will follow\n'
         '  "task_request"      - the user wants something PRODUCED for them: write, draft,\n'
         '                        create, plan or design an email, campaign, strategy, post\n'
+        '  "advice_request"    - the user wants RECOMMENDATIONS about something that already\n'
+        '                        exists: what to add, improve, change or fix on a page,\n'
+        '                        product or process. "how can we increase engagement",\n'
+        '                        "what features should we add", "suggest ways to ...".\n'
+        '                        The retrieved pages are the SITUATION, not the answer.\n'
         '  "open_question"     - anything else\n\n'
         "Rules:\n"
         "- Resolve pronouns (he/she/it/they) using the recent conversation.\n"
         "- attribute is non-null ONLY for attribute_lookup.\n"
         "- search_query must be a standalone query that works with no conversation context.\n"
+        "\n"
+        "search_query is the hardest field. Get it right:\n"
+        "- It is the text a DOCUMENT that answers this would contain — not the "
+        "user's question reworded. A search engine matches documents, not questions.\n"
+        "- Use the CONVENTIONAL term for the concept, not the user's wording. People "
+        "describe things loosely; the pages that answer them use the standard term. "
+        "If the user's phrasing is ambiguous or informal, translate it.\n"
+        "- Drop question framing entirely: no 'why', 'how come', 'is there', 'can you'.\n"
+        "- A question about something being ABSENT, MISSING, DELAYED or NOT WORKING "
+        "must search for the POSITIVE topic plus an analysis word. Nothing is written "
+        "about an absence; the analysis lives under the topic itself.\n"
+        f"- TODAY IS {_dt.date.today().isoformat()}. Never invent a year. Use a year "
+        f"ONLY if the user gave one, or if the question means 'now' — and then it is "
+        f"{_dt.date.today().year}, not a year from your training data. A stale year in "
+        f"the query returns stale pages, which is worse than no year at all.\n"
+        "\n"
+        "Examples of the transformation:\n"
+        '  "why there are no job calls in year 2026?"\n'
+        '      BAD  "why are there no job calls in 2026"  (returns job boards)\n'
+        '      GOOD "hiring slowdown 2026 job market trends"\n'
+        '  "why is my internet so slow lately"\n'
+        '      GOOD "common causes of slow home internet speed"\n'
+        '  "how come nobody talks about X anymore"\n'
+        '      GOOD "X decline in popularity analysis"\n'
     )
 
     user_prompt = (
@@ -964,23 +1230,12 @@ def universal_intent_parse_llm(query: str, convo_history=None) -> Optional[dict]
     ]
 
     try:
-        # Prefer native JSON mode; fall back for providers/models without it.
-        try:
-            completion = llm_client.chat.completions.create(
-                model=LLM_MODEL_NAME,
-                messages=messages,
-                temperature=0.0,
-                max_tokens=300,
-                response_format={"type": "json_object"},
-            )
-        except Exception as e:
-            logging.debug(f"JSON mode unavailable for intent parse ({e}); retrying without it.")
-            completion = llm_client.chat.completions.create(
-                model=LLM_MODEL_NAME,
-                messages=messages,
-                temperature=0.0,
-                max_tokens=300,
-            )
+        # Goes through the shared pool: JSON-mode fallback, per-model quota
+        # cooldowns and failover all live in llm.py. This call used to retry on
+        # ANY exception, so a 429 here fired a second request immediately and
+        # never tried the other models.
+        from llm import chat as _llm_chat
+        completion = _llm_chat(messages, temperature=0.0, max_tokens=300, json_mode=True)
 
         text = (completion.choices[0].message.content or "").strip()
         parsed = _safe_extract_json(text)
@@ -1030,6 +1285,18 @@ def detect_intent_full(query: str, convo_history: Optional[List[str]] = None) ->
             logging.debug(f"{intent_type} overridden to task_request")
             intent_type, attribute = "task_request", None
 
+        # A request for RECOMMENDATIONS is never a lookup either, and the
+        # consequence is worse: a lookup shape carries "use only the context and
+        # stop if it does not answer", so "what features can we add to this page
+        # to collect first-party data" was answered with "the provided sources do
+        # not contain information on UI/UX principles". The page is the thing
+        # being advised on; it was never going to discuss its own design.
+        elif looks_like_advice_request(query) and intent_type in (
+                "attribute_lookup", "fact_lookup", "open_question", "definition",
+                "how_to"):
+            logging.debug(f"{intent_type} overridden to advice_request")
+            intent_type, attribute = "advice_request", None
+
         # An "attribute lookup" with no real attribute is not one. Seen live:
         # "which is best mutual funds ... in July 2026" came back as
         # attribute_lookup with attribute="which", which capped the answer at two
@@ -1043,6 +1310,12 @@ def detect_intent_full(query: str, convo_history: Optional[List[str]] = None) ->
         realtime = bool(parsed.get("requires_realtime")) or is_time_sensitive(query)
 
         search_query = parsed.get("search_query") or parsed.get("topic") or query
+        # Models date-stamp queries from their training data; a stale year
+        # sends the search into the past and the results are then discarded
+        # by the relevance gate — the same dead end as no search, reached
+        # more expensively. A year the USER gave is always kept.
+        if isinstance(search_query, str):
+            search_query = fix_query_year(search_query, query) or query
         result = {
             "entity": entity,
             "attribute": attribute,
@@ -1058,6 +1331,8 @@ def detect_intent_full(query: str, convo_history: Optional[List[str]] = None) ->
     intent_type = normalize_intent(spa_intent) if (spa_conf >= 0.6 and spa_intent) else "open_question"
     if looks_like_task_request(query):
         intent_type = "task_request"
+    elif looks_like_advice_request(query):
+        intent_type = "advice_request"
     attribute = clean_attribute(spa_attr) if intent_type == "attribute_lookup" else None
     if intent_type == "attribute_lookup" and not attribute:
         intent_type = "recommendation" if _looks_superlative(query) else "open_question"
@@ -1092,6 +1367,9 @@ __all__ = [
     "parse_query_with_spacy_safe", "universal_intent_parse_llm",
     "detect_intent_dynamic", "detect_intent_full", "normalize_intent",
     "clean_attribute", "is_time_sensitive", "detect_country",
-    "looks_like_task_request", "INTENT_TYPES",
+    "looks_like_task_request", "looks_like_advice_request", "clarifying_question", "fix_query_year",
+    "extract_urls", "asks_about_whole_site",
+    "subject_of_task", "name_specificity", "variant_names",
+    "discover_site_urls", "INTENT_TYPES",
     "HEADERS", "_indexed_urls",
 ]

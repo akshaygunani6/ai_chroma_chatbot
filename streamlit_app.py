@@ -132,6 +132,8 @@ ROUTE_STYLE = {
     "knowledge-graph": ("badge-kg",    "🕸", "Knowledge graph"),
     "curated":         ("badge-kg",    "✓",  "Verified answer"),
     "general":         ("badge-muted", "💡", "General knowledge"),
+    "snippet":         ("badge-web",   "⚡", "Search snippet"),
+    "site":            ("badge-web",   "🔗", "Site read"),
 }
 
 INTENT_ICON = {
@@ -141,7 +143,7 @@ INTENT_ICON = {
 }
 
 EXAMPLES = [
-    ("🎯", "Who is the CEO of Mega We Care?"),
+    ("🎯", "Who is the CEO of Vitalis Health?"),
     ("⚖️", "Compare vitamin D2 and vitamin D3"),
     ("🏆", "Protein-rich foods to gain muscle"),
     ("📰", "Top gaining Indian stocks today"),
@@ -179,7 +181,21 @@ def render_meta(stats: dict) -> None:
     if stats.get("elapsed"):
         chips.append(f'<span class="badge badge-muted">⏱ {stats["elapsed"]:.1f}s</span>')
 
+    # How much of what was written could be found in the retrieved sources.
+    g = stats.get("grounding")
+    if g is not None:
+        cls = "badge-local" if g >= 0.75 else ("badge-kg" if g >= 0.5 else "badge-web")
+        chips.append(f'<span class="badge {cls}">🔍 {g:.0%} grounded</span>')
+
     st.markdown(f'<div class="meta-row">{"".join(chips)}</div>', unsafe_allow_html=True)
+
+    unverified = stats.get("unverified") or []
+    if unverified:
+        with st.expander(f"⚠  Not found in sources ({len(unverified)})", expanded=False):
+            st.caption("These specifics were written by the model but do not appear in "
+                       "the retrieved pages. They may still be correct — check them "
+                       "before relying on them.")
+            st.markdown(" · ".join(f"`{u}`" for u in unverified))
 
     sources = stats.get("sources") or []
     if sources:
@@ -254,6 +270,45 @@ with st.sidebar:
         st.error(f"Backend unavailable: {e}")
 
     st.divider()
+    st.markdown("### 🧠 Model pool")
+    try:
+        import llm as _llm
+        rows = _llm.pool_status()
+        ready = [r for r in rows if r[2] == 0]
+        st.caption(f"{len(ready)} of {len(rows)} models available")
+        for model, provider, wait, toks in rows:
+            short = model.split("/")[-1]
+            if wait == 0:
+                st.markdown(f"- ✅ `{short}` — {toks:,} tok today")
+            else:
+                mins = wait / 60
+                when = f"{mins:.0f}m" if mins >= 1 else f"{wait:.0f}s"
+                st.markdown(f"- ⏳ `{short}` — resets in {when}")
+        if not ready:
+            st.error("Every model is rate-limited. Cached answers still work.")
+        import config as _cfg
+        if not _cfg.OPENROUTER_API_KEY:
+            st.caption("Set OPENROUTER_API_KEY to add more models (separate quota).")
+    except Exception as e:
+        st.caption(f"Pool unavailable: {e}")
+
+    st.divider()
+    st.markdown("### 🔋 Daily budget")
+    try:
+        import cache as _cm
+        b = _cm.token_budget_status()
+        st.progress(b["fraction"], text=f"{b['used']:,} / {b['limit']:,} tokens")
+        if b["fraction"] >= 0.9:
+            st.error("Almost out of today's allowance. Further questions will fail "
+                     "until it resets. Cached answers still work.")
+        elif b["fraction"] >= 0.7:
+            st.warning("Over 70% of today's token allowance used.")
+        st.caption("Estimated, not the provider's own count. Groq free tier: "
+                   "200,000 tokens/day.")
+    except Exception as e:
+        st.caption(f"Budget unavailable: {e}")
+
+    st.divider()
     st.markdown("### ⚡ Cache")
     try:
         import cache as cache_mod
@@ -266,6 +321,14 @@ with st.sidebar:
         st.caption(f"Tiers · {' → '.join(tiers)}")
         if cs.get("sqlite_entries") is not None:
             st.caption(f"Cached entries · {cs['sqlite_entries']:,}")
+        # Answers are cached for 24h. After a change to prompts, routing or
+        # retrieval, entries produced by the OLD pipeline are still served —
+        # which looks exactly like "the fix did not work".
+        if st.button("🗑  Clear cached answers", use_container_width=True,
+                     help="Do this after any change to prompts, routing or retrieval, "
+                          "otherwise answers from the previous version keep being served."):
+            cache_mod.clear()
+            st.success("Answer cache cleared. Ask again for a fresh answer.")
     except Exception as e:
         st.caption(f"Cache stats unavailable: {e}")
 

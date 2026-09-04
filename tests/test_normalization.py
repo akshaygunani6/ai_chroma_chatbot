@@ -49,7 +49,7 @@ def test_regression_ceo_name_becomes_searchable():
     The eval harness failed a CORRECT answer because of an invisible U+202F
     between the two words.
     """
-    out = normalize_text("The CEO of Mega We Care is Vivek\u202fDhawan.")
+    out = normalize_text("The CEO of Vitalis Health is Vivek\u202fDhawan.")
     assert "vivek dhawan" in out.lower()
 
 

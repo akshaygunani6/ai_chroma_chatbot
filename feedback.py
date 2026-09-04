@@ -240,13 +240,40 @@ def promote_answer(query: str, answer: str, sources: Optional[List[str]] = None)
         return False
 
 
-def find_curated_answer(q_emb, threshold: float = CURATED_MATCH_THRESHOLD
+def _names_agree(incoming: str, stored: str) -> bool:
+    """
+    Do two questions name the SAME subject?
+
+    Embedding similarity alone cannot answer this, and that is dangerous here
+    because a curated hit is returned BEFORE retrieval, intent detection or any
+    API call — nothing downstream can catch the mistake.
+
+    "plan a digital campaign for <product A> of <brand>" and the same sentence
+    with <product B> are the same sentence but for one word. They embed almost
+    identically: the shared 9 words of structure dominate the one word that
+    carries the entire meaning. So an answer approved for one product would be
+    served, verbatim and confidently, for a different one.
+
+    The guard is symmetric and generic: whatever each question NAMES, the other
+    must name too. Ordinary words are free to differ, so honest rephrasings
+    still match. No brand, product or domain is written here — the names are
+    whatever the questions themselves supply.
+    """
+    from retrieval import same_subject
+    return same_subject(incoming or "", stored or "")
+
+
+def find_curated_answer(q_emb, query: Optional[str] = None,
+                        threshold: float = CURATED_MATCH_THRESHOLD
                         ) -> Optional[Tuple[str, List[str], float]]:
     """
     Look for an approved answer to an equivalent question.
 
     Returns (answer, sources, similarity) or None. Only exercised on a very
-    close match — see CURATED_MATCH_THRESHOLD.
+    close match — see CURATED_MATCH_THRESHOLD — and, when `query` is supplied,
+    only when both questions name the same subject. Pass `query`: without it
+    the subject check cannot run and a near-identical question about a
+    different product can collect the wrong approved answer.
     """
     store = _get_curated_store()
     if store is None:
@@ -270,6 +297,14 @@ def find_curated_answer(q_emb, threshold: float = CURATED_MATCH_THRESHOLD
         answer = meta.get("answer")
         if not answer:
             continue
+
+        stored_q = meta.get("question") or doc.page_content or ""
+        if query and not _names_agree(query, stored_q):
+            logging.info(
+                f"[FEEDBACK] Rejected curated hit (sim={sim:.3f}): {query[:48]!r} "
+                f"and {stored_q[:48]!r} name different subjects.")
+            continue
+
         try:
             sources = json.loads(meta.get("sources_json") or "[]")
         except Exception:

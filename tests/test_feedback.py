@@ -140,3 +140,58 @@ def test_curated_threshold_is_strict():
     answering afresh, so the bar must stay high.
     """
     assert feedback.CURATED_MATCH_THRESHOLD >= 0.90
+
+
+# ---------------------------------------------------------------
+# Curated answers must not leak between subjects
+# ---------------------------------------------------------------
+# A curated hit is returned BEFORE retrieval, intent detection or any API call,
+# so nothing downstream can catch a wrong one. Two questions that differ only in
+# the product they name are the same sentence but for one word, and embed almost
+# identically — the shared structure dominates the one word carrying the whole
+# meaning. Without a subject check, an answer approved for one product is served
+# verbatim and confidently for another.
+
+def test_same_subject_is_accepted():
+    assert feedback._names_agree(
+        "plan a digital campaign for Zyntrix 400",
+        "help me plan an online campaign for Zyntrix 400")
+
+
+def test_different_product_is_rejected():
+    assert not feedback._names_agree(
+        "plan a digital campaign for Zyntrix 400 of Vitalis Health",
+        "plan a digital campaign for Hepalin Forte of Vitalis Health")
+
+
+def test_different_variant_of_the_same_family_is_rejected():
+    """The hardest case: sibling products sharing a name prefix."""
+    assert not feedback._names_agree(
+        "plan a campaign for Nova C Ester",
+        "plan a campaign for Nova C Chewable")
+
+
+def test_different_brand_is_rejected():
+    assert not feedback._names_agree(
+        "what does Vitalis Health sell",
+        "what does Northwind Labs sell")
+
+
+def test_different_site_is_rejected():
+    """A URL-scoped answer must not be reused for a different site."""
+    assert not feedback._names_agree(
+        "summarise https://example.com",
+        "summarise https://northwind.example.org")
+
+
+def test_questions_naming_nothing_fall_back_to_similarity():
+    """With no names to compare, structural similarity is all there is."""
+    assert feedback._names_agree("how do I stay healthy", "how can I stay healthy")
+
+
+def test_a_name_on_only_one_side_is_rejected():
+    """Symmetric: a general question must not collect a product-specific answer."""
+    assert not feedback._names_agree("how do I stay healthy",
+                                     "is Zyntrix 400 good for health")
+    assert not feedback._names_agree("is Zyntrix 400 good for health",
+                                     "how do I stay healthy")

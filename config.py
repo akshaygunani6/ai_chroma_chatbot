@@ -62,6 +62,66 @@ LLM_CONFIG = {
     "api_key": GROQ_API_KEY
 }
 
+# ---- Model fallback chain -------------------------------------------------
+# Rate limits are PER MODEL: a 429 names the model it applies to, and the others
+# are still usable. Chaining several therefore multiplies the daily allowance
+# instead of sharing one — which is what makes a second question work after the
+# first has exhausted the primary model.
+#
+# Ordered best-first. rag_core tries each in turn, skipping any currently in
+# quota cooldown, and only reports failure when every one is unavailable.
+#
+# Measured on this workload (see the benchmark in the project history):
+#   gpt-oss-120b   2.6s, 431 reasoning tokens  - strongest, the default
+#   qwen3.8-27b    1.9s, 0 reasoning tokens    - fastest, no reasoning overhead
+#   gpt-oss-20b    1.9s, 517 reasoning tokens  - smaller sibling
+# qwen3.6-27b is deliberately excluded: it leaks its raw <think> block into the
+# answer content.
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+
+def _default_chain():
+    chain = [
+        {"provider": "groq", "model": os.getenv("LLM_MODEL", "openai/gpt-oss-120b")},
+        {"provider": "groq", "model": "qwen/qwen3.8-27b"},
+        {"provider": "groq", "model": "openai/gpt-oss-20b"},
+    ]
+    # OpenRouter has its own separate allowance, so it extends the pool rather
+    # than competing with it. Only added when a key is configured.
+    #
+    # Chosen by benchmarking every free text model on this project's own
+    # grounded-ranking task (correct descending order, no leaked reasoning,
+    # non-empty output). Results:
+    #     minimax/minimax-m3            4.8s   826ch  order ok   <- fastest good
+    #     inclusionai/ling-3.0-flash-fin 6.3s  788ch  order ok
+    #     minimax/minimax-m2.7          13.2s 1113ch  order ok
+    #     nvidia/nemotron-3.5-lightning 49.4s 4086ch  LEAKS "Here's a thinking
+    #                                                 process:" into the answer
+    #     nvidia/nemotron-3-super-120b  65.4s  184ch  slow and truncated
+    #     z-ai/glm-5.2, google/gemma-4-*        HTTP 429 (heavily contended)
+    #     thinkingmachines/inkling              HTTP 403 (restricted)
+    #     openrouter/free                       empty response
+    # Re-run scratch benchmarks before changing this list: free-tier
+    # availability and quality shift week to week.
+    if OPENROUTER_API_KEY:
+        for m in os.getenv(
+            "OPENROUTER_MODELS",
+            "minimax/minimax-m3:free,"
+            "inclusionai/ling-3.0-flash-fin:free,"
+            "minimax/minimax-m2.7:free",
+        ).split(","):
+            m = m.strip()
+            if m:
+                chain.append({"provider": "openrouter", "model": m})
+    return chain
+
+LLM_FALLBACK_CHAIN = _default_chain()
+
+# How long to bench a model after a quota refusal that gives no explicit reset.
+QUOTA_COOLDOWN_DEFAULT = float(os.getenv("QUOTA_COOLDOWN_DEFAULT", 120))
+# A per-day refusal usually means hours, not minutes; do not keep probing it.
+QUOTA_COOLDOWN_DAILY = float(os.getenv("QUOTA_COOLDOWN_DAILY", 60 * 60))
+
 # gpt-oss is a REASONING model: its internal reasoning tokens are billed against
 # max_tokens before a single visible character is emitted. A budget that looks
 # generous for the answer alone can be consumed entirely by reasoning, leaving
@@ -112,6 +172,53 @@ TOP_SIM_TOPIC_THRESHOLD = float(os.getenv("TOP_SIM_TOPIC_THRESHOLD", 0.15))
 # --- Retrieval / context budget ---
 LOCAL_RETRIEVAL_K = int(os.getenv("LOCAL_RETRIEVAL_K", 30))
 
+# --- Hybrid retrieval (dense + lexical, fused by RRF) ---
+# A dense-only search is good at meaning and bad at names. Embeddings place
+# "Zyntrix 400", "Zyntrix 200" and "Zyntrex" within a hair of each other because they
+# ARE semantically near-identical — same brand, same category, same page
+# template — so the exact token the user typed, the one thing that distinguishes
+# them, is precisely what gets smoothed away. The lexical channel restores it.
+# Set HYBRID_RETRIEVAL=0 to fall back to dense-only.
+HYBRID_RETRIEVAL = os.getenv("HYBRID_RETRIEVAL", "1").lower() not in ("0", "false", "no")
+
+# How many exact-match terms to scan for. Chroma's `$contains` is a linear scan,
+# so this stays small; `retrieval.lexical_query_terms` picks the distinctive
+# ones and drops catalogue-wide filler ("product", "health", "tablet").
+LEXICAL_QUERY_TERMS = int(os.getenv("LEXICAL_QUERY_TERMS", 3))
+LEXICAL_RETRIEVAL_K = int(os.getenv("LEXICAL_RETRIEVAL_K", 20))
+
+# A term appearing in more than this fraction of the corpus is not a key — it
+# cannot separate one chunk from another. Measured from the corpus at query
+# time rather than declared in a word list, because "which words are too
+# common" is a property of the DATA, not of English: "supplement" is filler in
+# a pharmacy catalogue and a strong key in a news corpus. Whatever you index,
+# this tunes itself. 0.40 is deliberately permissive — the aim is to reject
+# words that are genuinely everywhere, not to second-guess the ranking.
+LEXICAL_MAX_DF = float(os.getenv("LEXICAL_MAX_DF", 0.40))
+
+# Build knowledge-graph triples while indexing. One LLM call PER PAGE, so a
+# bulk run of 200 pages is 200 calls against a 200,000 token daily cap — enough
+# to leave nothing for answering questions. Turn it off for the initial load of
+# a large site, then back on for incremental indexing. Retrieval does not
+# depend on the graph (invariant 7); it is a precision layer on top.
+# `indexer.py --no-kg` sets this for a single run.
+INDEX_BUILD_KG = os.getenv("INDEX_BUILD_KG", "1").lower() not in ("0", "false", "no")
+
+# RRF fusion weights. Dense is weighted higher because it is the channel that
+# generalises: it answers paraphrased questions the lexical channel cannot see
+# at all. Lexical is the corrective, not the primary. Both channels agreeing on
+# a chunk still beats either one ranking it first, which is the discrimination
+# the fusion exists to make.
+DENSE_WEIGHT = float(os.getenv("DENSE_WEIGHT", 1.0))
+LEXICAL_WEIGHT = float(os.getenv("LEXICAL_WEIGHT", 0.6))
+
+# Web/site page chunking. Larger than the old hardcoded 1500/200 would suggest
+# is safe because MAX_CONTEXT_CHARS, not chunk size, is what bounds the prompt —
+# and a chunk that splits a dosage table across two pieces loses the row that
+# made it worth retrieving.
+WEB_CHUNK_SIZE = int(os.getenv("WEB_CHUNK_SIZE", 1500))
+WEB_CHUNK_OVERLAP = int(os.getenv("WEB_CHUNK_OVERLAP", 200))
+
 # The binding constraint is the provider's tokens-per-minute limit, NOT the
 # model's context window. Groq's free tier allows 8000 TPM for gpt-oss-120b, and
 # a request is rejected with HTTP 413 when prompt_tokens + max_tokens exceeds it.
@@ -148,7 +255,7 @@ MMR_DIVERSITY = float(os.getenv("MMR_DIVERSITY", 0.25))
 # context):
 #     best mutual funds SIP india      +9.32   on topic
 #     protein rich foods muscle gain   +6.87   on topic
-#     who is the CEO of Mega We Care   +5.10   on topic
+#     who is the CEO of Vitalis Health   +5.10   on topic
 #     girl psychology / momos          -2.32   OFF topic
 #     capital of Mongolia             -11.03   OFF topic
 # Zero sits in a 7.4-point gap and is also the natural boundary for ms-marco
@@ -182,24 +289,70 @@ WEAK_DOMAINS = {"reddit.com", "facebook.com", "linkedin.com", "medium.com"}
 
 # Primary, regulatory and established reference sources. Relevance scoring cannot
 # infer authority — a content-farm page can out-match a regulator's own filing —
-# so trust is stated explicitly and added as a ranking bonus. Extend this per
-# deployment: it is the main lever for "answer from sources my client trusts".
-TRUSTED_DOMAINS = {
-    # India — markets & regulators
-    "nseindia.com", "bseindia.com", "sebi.gov.in", "rbi.org.in", "amfiindia.com",
-    "valueresearchonline.com", "moneycontrol.com", "morningstar.in",
-    "economictimes.indiatimes.com", "livemint.com", "business-standard.com",
-    # Global reference
-    "reuters.com", "bloomberg.com", "ft.com", "wsj.com", "apnews.com", "bbc.com",
-    "morningstar.com", "investopedia.com",
-    # Health / science
+# so trust is stated explicitly and added as a ranking bonus.
+#
+# These defaults are a domain-neutral STARTING SET: international news wires and
+# public health/science bodies, which are reasonable for any deployment. They
+# are not a recommendation for any particular sector. Set TRUSTED_DOMAINS in the
+# environment to replace them entirely, or EXTRA_TRUSTED_DOMAINS to add to them:
+#
+#   TRUSTED_DOMAINS="sec.gov,federalreserve.gov"        # replace the defaults
+#   EXTRA_TRUSTED_DOMAINS="nseindia.com,amfiindia.com"  # add sector sources
+#
+# This is the main lever for "answer from sources my client trusts".
+_DEFAULT_TRUSTED = {
+    # International news wires
+    "reuters.com", "apnews.com", "bbc.com", "ft.com", "bloomberg.com", "wsj.com",
+    # Public health and science bodies
     "who.int", "nih.gov", "ncbi.nlm.nih.gov", "pubmed.ncbi.nlm.nih.gov",
-    "mayoclinic.org", "clevelandclinic.org", "cochrane.org", "nhs.uk",
+    "cochrane.org", "mayoclinic.org", "nhs.uk",
 }
+
+
+def _domain_set(raw: str) -> set:
+    """Parse a comma/space separated domain list, tolerating scheme and www."""
+    out = set()
+    for part in re.split(r"[,\s]+", raw or ""):
+        d = part.strip().lower()
+        d = re.sub(r"^https?://", "", d).split("/")[0]
+        d = d[4:] if d.startswith("www.") else d
+        if d:
+            out.add(d)
+    return out
+
+
+TRUSTED_DOMAINS = (_domain_set(os.getenv("TRUSTED_DOMAINS", ""))
+                   or set(_DEFAULT_TRUSTED))
+TRUSTED_DOMAINS |= _domain_set(os.getenv("EXTRA_TRUSTED_DOMAINS", ""))
+
+# Domains YOU own. Searching the web for your own products returns resellers,
+# marketplace listings and price-comparison pages, and those routinely outrank
+# the manufacturer's own page — observed live, with marketplace listings cited
+# as sources for a company's own product. Nobody is a better authority on a
+# product than whoever makes it, so an owned domain gets the trusted bonus PLUS
+# a further boost, and is never demoted by the domain-reliability learner.
+#
+#   OWN_DOMAINS="example.com,shop.example.com,example.co.ke"
+#
+# Empty by default: the product cannot know whose deployment it is.
+OWN_DOMAINS = _domain_set(os.getenv("OWN_DOMAINS", ""))
+TRUSTED_DOMAINS |= OWN_DOMAINS
+
+# Extra ranking weight for a domain you own, on top of TRUSTED_BOOST. Enough to
+# put the manufacturer's page above a marketplace listing that has better SEO.
+OWN_DOMAIN_BOOST = float(os.getenv("OWN_DOMAIN_BOOST", 0.25))
 # Weight of the trusted-source bonus in search ranking. Large enough to lift an
 # authoritative page over a well-optimised content farm, small enough that an
 # off-topic trusted page cannot beat a clearly relevant one.
 TRUSTED_BOOST = float(os.getenv("TRUSTED_BOOST", 0.18))
+
+# Weight of exact product-name matching. Sibling products share a name prefix —
+# NOVA C / NOVA-C Ester / NOVA C 1000 / NOVA C Yummy Gummyz — so every similarity
+# measure rates them equally and Google's own order decides, which put the Ester
+# variant first and produced a campaign for the wrong product. Large enough to
+# lift an exact match over a better-ranked sibling; not large enough to beat a
+# clearly more relevant page.
+NAME_EXACT_BOOST = float(os.getenv("NAME_EXACT_BOOST", 0.30))
 
 WEB_SEARCH_RESULTS = int(os.getenv("WEB_SEARCH_RESULTS", 10))  # Google CSE caps at 10/call
 # Region bias for search (Google CSE `gl`). Left blank so it is inferred per
@@ -219,6 +372,49 @@ WEB_FETCH_TOP_N = int(os.getenv("WEB_FETCH_TOP_N", 5))
 WEB_MIN_PAGES = int(os.getenv("WEB_MIN_PAGES", 3))
 WEB_FETCH_TIMEOUT = int(os.getenv("WEB_FETCH_TIMEOUT", 25))
 WEB_MIN_PAGE_CHARS = int(os.getenv("WEB_MIN_PAGE_CHARS", 250))
+
+# --- Reading a site named in the question ---
+# A URL in the question is an instruction to read THAT site, not a search term.
+# Observed: "how can we engage users on our website https://..." was sent to
+# Google, returned nothing relevant, and was answered from general knowledge
+# without ever visiting the site in question.
+SITE_MODE_ENABLED = os.getenv("SITE_MODE_ENABLED", "true").lower() == "true"
+# Pages to read when the question is about the site as a whole. The homepage
+# alone cannot answer "what do we sell" or "how do we engage visitors".
+SITE_CRAWL_PAGES = int(os.getenv("SITE_CRAWL_PAGES", 8))
+# Candidates pulled from the sitemap before fetching; more than we read, so the
+# unreachable ones can be skipped without a second discovery pass.
+SITE_DISCOVER_LIMIT = int(os.getenv("SITE_DISCOVER_LIMIT", 14))
+
+# --- Snippet-first shortcut ---
+# Reading five pages costs 12-30s. For a narrow factual question the answer is
+# usually already in the search snippet, and confirming what we can already see
+# is latency the user feels on every question.
+#
+# Safe ONLY because it is verified: the strict extractor must quote its evidence
+# VERBATIM from the snippet, otherwise the pipeline falls through to the full
+# page read. Snippet-only SYNTHESIS remains banned (invariant 4) — 160
+# characters cannot support a written answer. This shortcut extracts a single
+# checked fact; it never writes prose from snippets.
+SNIPPET_FIRST_ENABLED = os.getenv("SNIPPET_FIRST_ENABLED", "true").lower() == "true"
+# Snippets shown to the extractor. Cheap: a handful of ~160-char strings.
+SNIPPET_CANDIDATES = int(os.getenv("SNIPPET_CANDIDATES", 8))
+# Longer questions carry more conditions than a snippet can satisfy.
+SNIPPET_MAX_QUERY_WORDS = int(os.getenv("SNIPPET_MAX_QUERY_WORDS", 14))
+
+# --- Groundedness check ---
+# Every other safeguard runs BEFORE the answer exists; this one inspects what was
+# actually written. Specific tokens — ingredients, figures, place names — are
+# checked against the retrieved text by plain string matching: free, instant, and
+# it catches exactly the failures that cost trust here ("silymarin" in a product
+# that contains none, "United States" for a market the company does not sell in).
+# It cannot catch a fluent lie built from real words, so it is advisory: it
+# reports what could not be verified rather than deleting text.
+GROUNDING_CHECK_ENABLED = os.getenv("GROUNDING_CHECK_ENABLED", "true").lower() == "true"
+# Below this supported-claim ratio the answer carries a visible caution.
+# Measured: a fabricated campaign scored 0.22, the same campaign grounded in the
+# real product pages scored 0.93.
+GROUNDING_MIN_RATIO = float(os.getenv("GROUNDING_MIN_RATIO", 0.75))
 
 # --- Regex ---
 # This is only used for very specific attribute checks (like age)

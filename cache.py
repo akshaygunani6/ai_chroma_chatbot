@@ -495,3 +495,143 @@ def domain_stats_summary(limit: int = 20) -> list:
             pass
     out.sort(key=lambda r: (r[3], -(r[1] + r[2])))
     return out[:limit]
+
+
+# ---------------------------------------------------------------
+# Daily token budget
+# ---------------------------------------------------------------
+# Groq's free tier caps tokens PER DAY (200,000 for gpt-oss-120b), not just per
+# minute. Exhausting it takes the assistant offline for hours, and the first
+# warning you get is a 429 mid-conversation. Tracking an estimate locally gives
+# the operator a number to watch instead of a surprise.
+#
+# This is an ESTIMATE: prompt characters / CHARS_PER_TOKEN plus the requested
+# completion budget. It cannot see the provider's own accounting, so treat it as
+# an early-warning gauge, not a ledger.
+TOKEN_BUDGET_PER_DAY = int(os.getenv("LLM_TPD_LIMIT", 200_000))
+
+
+def _today_key() -> str:
+    return f"tok:{CACHE_VERSION}:{time.strftime('%Y-%m-%d')}"
+
+
+def record_token_usage(tokens: int) -> None:
+    if not CACHE_ENABLED or tokens <= 0:
+        return
+    key = _today_key()
+    try:
+        current = int(_sql_get(key) or 0)
+    except (TypeError, ValueError):
+        current = 0
+    total = current + int(tokens)
+    # Two days of TTL so a run just before midnight is not lost mid-query.
+    _sql_set(key, str(total), 60 * 60 * 48)
+    _mem_set(key, str(total), 60 * 60 * 48)
+
+
+def tokens_used_today() -> int:
+    if not CACHE_ENABLED:
+        return 0
+    try:
+        return int(_mem_get(_today_key()) or _sql_get(_today_key()) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def token_budget_status() -> dict:
+    used = tokens_used_today()
+    limit = TOKEN_BUDGET_PER_DAY
+    return {
+        "used": used,
+        "limit": limit,
+        "remaining": max(0, limit - used),
+        "fraction": min(1.0, used / limit) if limit else 0.0,
+    }
+
+
+# ---------------------------------------------------------------
+# Per-model availability (quota cooldowns)
+# ---------------------------------------------------------------
+# Each model carries its OWN rate limits — the 429 names the model it applies
+# to. When one is exhausted the others are still usable, so the pipeline should
+# move on rather than fail. Recording the cooldown here (rather than in memory)
+# means a restart does not send the app straight back into an exhausted model,
+# and the app and indexer share what they have learned.
+def _model_key(model: str) -> str:
+    return f"mdl:{CACHE_VERSION}:{(model or '').lower()}"
+
+
+def mark_model_exhausted(model: str, seconds: float, reason: str = "") -> None:
+    """Take a model out of rotation until its quota is expected to reset."""
+    if not model or not CACHE_ENABLED:
+        return
+    seconds = max(5.0, min(float(seconds or 60.0), 60 * 60 * 24))
+    until = time.time() + seconds
+    payload = json.dumps({"until": until, "reason": reason[:200]})
+    _sql_set(_model_key(model), payload, int(seconds) + 60)
+    _mem_set(_model_key(model), payload, int(seconds) + 60)
+    logging.warning(f"[QUOTA] {model} unavailable for {seconds:.0f}s ({reason[:60]})")
+
+
+def model_available_in(model: str) -> float:
+    """Seconds until this model may be used again. 0.0 means available now."""
+    if not model or not CACHE_ENABLED:
+        return 0.0
+    raw = _mem_get(_model_key(model)) or _sql_get(_model_key(model))
+    if not raw:
+        return 0.0
+    try:
+        until = float(json.loads(raw).get("until", 0))
+    except Exception:
+        return 0.0
+    return max(0.0, until - time.time())
+
+
+def clear_model_cooldowns() -> int:
+    """Put every model back in rotation. For tests and manual recovery."""
+    con = _connect()
+    if con is None:
+        return 0
+    try:
+        prefix = f"mdl:{CACHE_VERSION}:"
+        n = con.execute("SELECT COUNT(*) FROM kv WHERE key LIKE ?", (prefix + "%",)).fetchone()[0]
+        con.execute("DELETE FROM kv WHERE key LIKE ?", (prefix + "%",))
+        con.commit()
+        with _mem_lock:
+            for k in [k for k in _mem if k.startswith(prefix)]:
+                _mem.pop(k, None)
+        return int(n)
+    except Exception:
+        return 0
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+
+def model_status(models) -> list:
+    """[(model, seconds_until_available), ...] for the sidebar."""
+    return [(m, model_available_in(m)) for m in (models or [])]
+
+
+def record_model_tokens(model: str, tokens: int) -> None:
+    """Per-model daily estimate, so one model's spend is visible separately."""
+    if not model or not CACHE_ENABLED or tokens <= 0:
+        return
+    key = f"mtok:{CACHE_VERSION}:{time.strftime('%Y-%m-%d')}:{model.lower()}"
+    try:
+        current = int(_sql_get(key) or 0)
+    except (TypeError, ValueError):
+        current = 0
+    _sql_set(key, str(current + int(tokens)), 60 * 60 * 48)
+
+
+def model_tokens_today(model: str) -> int:
+    if not model or not CACHE_ENABLED:
+        return 0
+    key = f"mtok:{CACHE_VERSION}:{time.strftime('%Y-%m-%d')}:{model.lower()}"
+    try:
+        return int(_sql_get(key) or 0)
+    except (TypeError, ValueError):
+        return 0

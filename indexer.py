@@ -10,6 +10,7 @@ for pages whose static HTML looks like an empty JavaScript shell
 Run modes: --query, --file, --watch. See __main__ at the bottom.
 """
 import os
+import sys
 import uuid
 import logging
 import time
@@ -37,10 +38,11 @@ from factory import chroma
 from utils import (
     clean_html, embed_texts, embed_query_text, cosine_sim,
     _indexed_urls, google_search_async, HEADERS,
-    fetch_page_fast_async, distance_to_similarity,
+    fetch_page_fast_async, distance_to_similarity, discover_site_urls,
 )
 # Import settings from config
 import config
+from retrieval import contextualize
 
 from knowledge_graph import add_document_to_graph, persist_graph
 
@@ -231,17 +233,33 @@ async def _index_urls_core_async(urls: List[str], topic: Optional[str] = None) -
         parsed = urlparse(url)
         domain = parsed.netloc or ""
 
-        # ✅ Update Knowledge Graph from full page text
-        try:
-            add_document_to_graph(source_url=url, text=text, topic=topic)
-        except Exception as e:
-            logging.warning(f"[KG] Failed to update graph for {url}: {e}")
+        # ✅ Update Knowledge Graph from full page text.
+        # One LLM call per page, so this dominates indexing cost and is the
+        # first thing to turn off for a bulk run: 200 pages is 200 calls
+        # against a 200,000 token DAILY cap, which would leave nothing to
+        # answer questions with. Vector retrieval works fine without the graph
+        # (invariant 7); the graph is a precision layer, not a prerequisite.
+        if config.INDEX_BUILD_KG:
+            try:
+                add_document_to_graph(source_url=url, text=text, topic=topic)
+            except Exception as e:
+                logging.warning(f"[KG] Failed to update graph for {url}: {e}")
 
         # Existing RAG chunking pipeline
         doc = Document(page_content=text, metadata={})
         chunks = splitter.split_documents([doc])
         if not chunks:
             continue
+
+        # Contextual chunk headers (invariant 44). A chunk loses its document
+        # identity the moment it is split: "Take one capsule three times daily"
+        # is an orphan that matches every product page in the catalogue equally
+        # well. Prepending "NOVA C — vitalishealth.com" before EMBEDDING restores
+        # it, and is what lets the vector store tell two sibling products apart.
+        # Must happen here, at index time — doing it at query time would leave
+        # every vector already in Chroma context-free.
+        for c in chunks:
+            c.page_content = contextualize(c.page_content, url=url, topic=topic)
 
         chunk_texts = [c.page_content for c in chunks]
         try:
@@ -257,11 +275,19 @@ async def _index_urls_core_async(urls: List[str], topic: Optional[str] = None) -
             if not deduplicate_by_vector(chunk_emb):
                 continue
 
+            # Chroma rejects a None metadata value outright and fails the whole
+            # batch: "Expected metadata value to be a str, int, float or bool,
+            # got None". Every indexing path that has no topic — `--site`, and
+            # `--query`, which never passed one — therefore wrote NOTHING while
+            # logging a successful scrape and chunk count. Omit empty keys
+            # rather than passing None.
             chunk_doc.metadata = {
-                "source": url,
-                "domain": domain,
-                "indexed_at": datetime.now(timezone.utc).isoformat(),
-                "topic": topic,
+                k: v for k, v in {
+                    "source": url,
+                    "domain": domain,
+                    "indexed_at": datetime.now(timezone.utc).isoformat(),
+                    "topic": topic,
+                }.items() if v is not None and v != ""
             }
             final_docs_to_add.append(chunk_doc)
             final_embeddings_to_add.append(list(chunk_emb))
@@ -401,7 +427,46 @@ if __name__ == "__main__":
     parser.add_argument("--file", type=str, help="Path to a text file with one topic per line for batch indexing.")
     parser.add_argument("--query", type=str, help="A single query to search and index.")
     parser.add_argument("--watch", action="store_true", help=f"Run in watch mode, monitoring {config.INDEXING_QUEUE_FILE}.")
+    parser.add_argument("--site", type=str, metavar="URL",
+                        help="Crawl a site's sitemap and index every page. Use this to "
+                             "load your own product catalogue into the knowledge base.")
+    parser.add_argument("--limit", type=int, default=200,
+                        help="Maximum pages to index from --site (default 200).")
+    parser.add_argument("--no-kg", action="store_true",
+                        help="Skip knowledge-graph extraction. One LLM call per page is "
+                             "saved, which matters on a bulk load: 200 pages against a "
+                             "200,000 token daily cap leaves nothing for answering.")
     args = parser.parse_args()
+
+    if args.no_kg:
+        config.INDEX_BUILD_KG = False
+        logging.info("Knowledge-graph extraction disabled for this run.")
+
+    # --site needs no search API: the sitemap says what exists, so this branch
+    # is checked before the Google key requirement below. Indexing your own
+    # catalogue is exactly the case where you already know every URL.
+    if args.site:
+        logging.info(f"Discovering pages on {args.site} ...")
+        urls = discover_site_urls(args.site, limit=args.limit)
+        if not urls:
+            logging.error(
+                f"No pages discovered on {args.site}. The site may have no sitemap, "
+                f"or may block automated access. Try --file with explicit URLs.")
+            sys.exit(1)
+
+        logging.info(f"Found {len(urls)} page(s). Indexing...")
+        for u in urls[:10]:
+            logging.info(f"   {u}")
+        if len(urls) > 10:
+            logging.info(f"   ... and {len(urls) - 10} more")
+
+        added = index_urls(urls, topic=None)
+        logging.info(f"Site indexing complete: {added} chunk(s) added from {len(urls)} page(s).")
+        if not added:
+            logging.warning(
+                "Nothing was added. Either every chunk was already indexed, or the "
+                "pages are client-rendered and returned no readable text.")
+        sys.exit(0)
 
     if not config.GOOGLE_API_KEY or not config.CUSTOM_GOOGLE_CX:
         logging.error("GOOGLE_API_KEY or CUSTOM_GOOGLE_CX not set. Indexer cannot run.")

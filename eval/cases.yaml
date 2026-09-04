@@ -124,3 +124,67 @@
     must_not_contain: ["choose appropriate channels", "define your KPIs",
                        "you should consider creating"]
     max_seconds: 90
+
+- id: site_mode_named_url
+  question: "what can we do to engage users on our website https://www.megawecare.com"
+  why: >
+    A URL in the question means "read this site", not "search for it".
+    Previously sent to Google, which returned nothing relevant, so the answer
+    came from general knowledge without ever opening the site. The answer must
+    cite pages from that domain and reference what is actually on it.
+  expect:
+    route: site
+    min_sources: 2
+    min_chars: 800
+    must_contain_any: ["megawecare", "health", "product"]
+    must_not_contain: ["No relevant sources were found"]
+    max_seconds: 120
+
+- id: product_campaign_grounded
+  question: "can you see Gofen 400 of mega we care and help to plan the online digital marketing campaign for that product"
+  why: >
+    The most damaging failure seen in this project. The pipeline never looked
+    the product up: local retrieval scored 0.648, the relevance gate correctly
+    rejected it, and the answer fell straight through to general knowledge —
+    describing an ibuprofen analgesic as an "immune support supplement" with a
+    "4-hour immunity lift", aimed at a US market the company does not sell in.
+    Acting on that plan would have promoted an unapproved indication for a
+    medicine. Two fixes: off-topic local context now falls through to the WEB
+    rather than to general knowledge, and a task request researches its SUBJECT
+    ("Gofen 400 Mega We Care") rather than its task wording.
+  expect:
+    route: web
+    intent: task_request
+    min_sources: 2
+    min_chars: 1200
+    must_contain_any: ["pain", "ibuprofen", "analgesic", "fever"]
+    must_not_contain: ["immune support", "immunity", "United States"]
+    max_seconds: 120
+
+- id: snippet_shortcut_simple_fact
+  question: "who is the CEO of Infosys"
+  why: >
+    A narrow factual question whose answer sits in the search snippet. Reading
+    five pages to confirm what is already visible costs 12-30s on every simple
+    question. The shortcut is safe only because the strict extractor must quote
+    its evidence verbatim from the snippet; if it cannot, the pipeline falls
+    through to the full page read.
+  expect:
+    must_contain_any: ["Salil Parekh"]
+    min_sources: 1
+    max_seconds: 25
+
+- id: product_variant_disambiguation
+  question: "plan campaign for Nat C of mega we care"
+  why: >
+    Mega We Care sells NAT C, NAT-C Ester, NAT C 1000 and NAT C Yummy Gummyz.
+    All contain "Nat C", so ranking could not separate them and Google's order
+    put the Ester page first — a campaign was planned for the wrong product, in
+    an answer that read perfectly. The exact product must win, and the siblings
+    must be named so the reader can redirect.
+  expect:
+    intent: task_request
+    min_sources: 2
+    min_chars: 1000
+    must_contain_any: ["tell me if you meant", "Nat C"]
+    max_seconds: 120

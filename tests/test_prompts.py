@@ -50,13 +50,57 @@ def test_terse_intents_get_smaller_budgets_than_structured_ones():
 # ---------------------------------------------------------------
 # Grounding and voice always present
 # ---------------------------------------------------------------
-@pytest.mark.parametrize("intent", INTENT_TYPES)
-def test_grounding_rules_present_for_every_intent(intent):
+LOOKUP_INTENTS = [i for i in INTENT_TYPES if i not in prompts.ADVISORY_INTENTS]
+
+
+@pytest.mark.parametrize("intent", LOOKUP_INTENTS)
+def test_strict_grounding_for_lookup_intents(intent):
+    """For a question about what IS, the sources are the answer."""
     p = prompts.answer_system_prompt(intent, TODAY, has_sources=True)
     assert "ONLY the provided context" in p
     assert "Never infer" in p or "no assumptions" in p
     # Admitting ignorance must always be licensed, or the model guesses.
     assert "does not answer the question" in p
+
+
+@pytest.mark.parametrize("intent", sorted(prompts.ADVISORY_INTENTS))
+def test_advisory_intents_may_use_their_own_expertise(intent):
+    """
+    For a question about what SHOULD BE, the sources are the situation.
+
+    Live failure: "what UI/UX features can we add to this page so users engage
+    and give us first-party data" was answered "the provided sources do not
+    contain information on UI/UX principles". The page was retrieved and the
+    question was clear; the strict contract simply did not fit it. A product
+    page never discusses its own design.
+    """
+    p = prompts.answer_system_prompt(intent, TODAY, has_sources=True)
+    assert "ONLY the provided context" not in p
+    assert "SITUATION, not the answer" in p
+    assert "RECOMMENDATIONS are yours" in p
+    # The exact refusal that made this necessary must be forbidden by name.
+    assert "NEVER answer that the sources do not contain the recommendations" in p
+
+
+@pytest.mark.parametrize("intent", sorted(prompts.ADVISORY_INTENTS))
+def test_advisory_intents_still_cannot_invent_product_facts(intent):
+    """
+    Invariant 39 survives the relaxation: recommendations are free, claims
+    about what the subject IS are not.
+    """
+    p = prompts.answer_system_prompt(intent, TODAY, has_sources=True)
+    assert "FACTS about the subject still come from the context" in p
+
+
+def test_how_to_stays_strict():
+    """
+    "How do I install X" is a lookup wearing a verb — the sources are the
+    answer and invented steps are dangerous. Advisory how-tos are reclassified
+    to advice_request before the prompt is built.
+    """
+    assert "how_to" not in prompts.ADVISORY_INTENTS
+    p = prompts.answer_system_prompt("how_to", TODAY, has_sources=True)
+    assert "ONLY the provided context" in p
 
 
 @pytest.mark.parametrize("intent", INTENT_TYPES)
@@ -138,7 +182,7 @@ def test_fact_prompt_carries_the_extracted_value_and_dob_rule():
 # ---------------------------------------------------------------
 # Unanswerable questions and unsupported premises
 # ---------------------------------------------------------------
-@pytest.mark.parametrize("intent", INTENT_TYPES)
+@pytest.mark.parametrize("intent", LOOKUP_INTENTS)
 def test_irrelevant_sources_are_not_summarised(intent):
     """
     Regression: asked "girl psychology why they like to eat momos", the answer
@@ -203,3 +247,38 @@ def test_task_request_requires_concrete_numbers():
     shape = prompts.shape_for("task_request")
     assert "number on every decision" in shape
     assert "assumption" in shape
+
+
+# ---------------------------------------------------------------
+# Fabrication guards on deliverables
+# ---------------------------------------------------------------
+def test_task_shape_forbids_inventing_product_facts():
+    """
+    Regression: asked to plan a campaign for "Zyntrix 400 of Vitalis Health", the
+    assistant never looked the product up and described an ibuprofen analgesic
+    as an "immune support supplement" with a "4-hour immunity lift", aimed at a
+    US market the company does not sell in. A plan built on invented facts is
+    worse than no plan.
+    """
+    shape = prompts.shape_for("task_request")
+    assert "FACTS ABOUT THE SUBJECT COME FROM THE CONTEXT" in shape
+    assert "Do not invent a category, an audience, a market or a benefit" in shape
+
+
+def test_task_shape_bans_unsupported_medical_claims():
+    """Claiming an indication a medicine does not have is a regulatory matter."""
+    shape = prompts.shape_for("task_request")
+    assert "medical use" in shape
+    assert "regulatory violation" in shape
+
+
+def test_task_shape_separates_assumed_numbers_from_asserted_facts():
+    """Budgets may be proposed; product attributes may not."""
+    shape = prompts.shape_for("task_request")
+    assert "invented NUMBERS clearly separate from established FACTS" in shape
+    assert "product attributes and market claims may not be assumed" in shape
+
+
+def test_task_shape_asks_rather_than_guesses_when_the_subject_is_unknown():
+    shape = prompts.shape_for("task_request")
+    assert "state the single question you need answered" in shape

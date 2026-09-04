@@ -55,8 +55,8 @@ def test_placeholder_citations_are_removed(placeholder):
 
 def test_regression_cjk_source_placeholder():
     """The exact output seen from gpt-oss-120b on a live query."""
-    assert run(["Vivek Dhawan is the CEO of Mega We Care. 【source】"]) == \
-        "Vivek Dhawan is the CEO of Mega We Care. "
+    assert run(["Vivek Dhawan is the CEO of Vitalis Health. 【source】"]) == \
+        "Vivek Dhawan is the CEO of Vitalis Health. "
 
 
 # ---------------------------------------------------------------
@@ -158,27 +158,27 @@ def test_plain_text_is_unchanged():
 # ---------------------------------------------------------------
 # fabricated-citation rejection (allowed_urls given)
 # ---------------------------------------------------------------
-SOURCES = ["https://www.facebook.com/MegaWeCareGlobal/"]
+SOURCES = ["https://www.facebook.com/VitalisHealthGlobal/"]
 
 
 def test_regression_fabricated_url_is_dropped():
     """
-    Seen live: the model cited megawecare.com while the only retrieved source
+    Seen live: the model cited vitalishealth.com while the only retrieved source
     was a facebook.com page.
     """
-    got = run(["The CEO is Vivek Dhawan【https://www.megawecare.com/】"], allowed=SOURCES)
+    got = run(["The CEO is Vivek Dhawan【https://www.vitalishealth.com/】"], allowed=SOURCES)
     assert got == "The CEO is Vivek Dhawan"
 
 
 def test_citation_matching_a_retrieved_source_is_kept():
-    got = run(["The CEO is X [https://www.facebook.com/MegaWeCareGlobal/]"], allowed=SOURCES)
+    got = run(["The CEO is X [https://www.facebook.com/VitalisHealthGlobal/]"], allowed=SOURCES)
     assert "facebook.com](" in got
 
 
 @pytest.mark.parametrize("variant", [
-    "https://facebook.com/MegaWeCareGlobal",
-    "http://www.facebook.com/MegaWeCareGlobal/",
-    "https://WWW.FACEBOOK.COM/megawecareglobal/",
+    "https://facebook.com/VitalisHealthGlobal",
+    "http://www.facebook.com/VitalisHealthGlobal/",
+    "https://WWW.FACEBOOK.COM/vitalishealthglobal/",
 ])
 def test_url_matching_tolerates_scheme_www_slash_and_case(variant):
     got = run([f"X [{variant}]"], allowed=SOURCES)

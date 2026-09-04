@@ -99,6 +99,45 @@ def get_llm_client():
     else:
         raise ValueError(f"Unknown LLM provider: {provider}")
 
+def get_llm_clients() -> dict:
+    """
+    One client per provider named in config.LLM_FALLBACK_CHAIN.
+
+    Both providers speak the OpenAI-compatible `chat.completions.create`
+    surface, so rag_core can swap between them by changing only the client and
+    the model string. A provider whose key is missing is simply absent from the
+    pool rather than raising — the chain then skips its models.
+    """
+    clients = {}
+    for entry in getattr(config, "LLM_FALLBACK_CHAIN", []):
+        provider = entry.get("provider")
+        if provider in clients:
+            continue
+        try:
+            if provider == "groq":
+                if config.GROQ_API_KEY:
+                    clients["groq"] = Groq(api_key=config.GROQ_API_KEY)
+            elif provider == "openrouter":
+                if config.OPENROUTER_API_KEY:
+                    from openai import OpenAI
+                    clients["openrouter"] = OpenAI(
+                        api_key=config.OPENROUTER_API_KEY,
+                        base_url=config.OPENROUTER_BASE_URL,
+                    )
+            elif provider == "openai":
+                if config.OPENAI_API_KEY:
+                    from openai import OpenAI
+                    clients["openai"] = OpenAI(api_key=config.OPENAI_API_KEY)
+        except Exception as e:
+            logging.warning(f"Could not build {provider} client: {e}")
+
+    usable = [e["model"] for e in getattr(config, "LLM_FALLBACK_CHAIN", [])
+              if e.get("provider") in clients]
+    logging.info(f"LLM pool: {len(clients)} provider(s), {len(usable)} model(s) — "
+                 + ", ".join(usable))
+    return clients
+
+
 def get_reranker():
     """Builds the reranker from config."""
     if not config.RERANKER_CONFIG["use_cross_encoder"]:
@@ -155,9 +194,19 @@ EMBEDDING_DIM = len(embeddings.embed_query("test"))
 # 2. Vector DB
 chroma = get_vector_store(embeddings)
 
-# 3. LLM Client
+# 3. LLM clients — one per provider in the fallback chain, plus the single
+#    primary client kept for backwards compatibility.
 llm_client = get_llm_client()
 LLM_MODEL_NAME = config.LLM_CONFIG['model_name']
+llm_clients = get_llm_clients()
+
+# The chain, filtered to entries we actually have a client for.
+LLM_CHAIN = [e for e in config.LLM_FALLBACK_CHAIN if e.get("provider") in llm_clients]
+if not LLM_CHAIN:
+    # Nothing configured beyond the primary; fall back to it alone so the
+    # pipeline behaves exactly as before.
+    LLM_CHAIN = [{"provider": config.LLM_CONFIG["provider"], "model": LLM_MODEL_NAME}]
+    llm_clients.setdefault(config.LLM_CONFIG["provider"], llm_client)
 
 # 4. Reranker
 reranker, USE_CROSS_ENCODER = get_reranker()

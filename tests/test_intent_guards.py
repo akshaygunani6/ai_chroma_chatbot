@@ -75,7 +75,7 @@ def test_time_bound_queries_are_detected(query):
 
 
 @pytest.mark.parametrize("query", [
-    "who is the CEO of Mega We Care",
+    "who is the CEO of Vitalis Health",
     "compare vitamin D2 and vitamin D3",
     "what is a systematic investment plan",
     "protein rich foods for muscle gain",
@@ -178,7 +178,7 @@ from scoring import looks_like_task_request, INTENT_TYPES
 
 
 @pytest.mark.parametrize("query", [
-    "can you help me to create a online digital campaign for NAT B product for megawecare",
+    "can you help me to create a online digital campaign for NAT B product for vitalishealth",
     "write me an email to customers",
     "draft a social media strategy",
     "can you write a blog post about vitamin D",
@@ -197,7 +197,7 @@ def test_production_requests_are_detected(query):
 
 
 @pytest.mark.parametrize("query", [
-    "who is the CEO of Mega We Care",
+    "who is the CEO of Vitalis Health",
     "best mutual funds in india",
     "what is a systematic investment plan",
     "how do I open a demat account",
@@ -224,3 +224,105 @@ def test_task_request_is_in_the_taxonomy():
 def test_task_aliases_normalize(alias):
     from scoring import normalize_intent
     assert normalize_intent(alias) == "task_request"
+
+
+# ---------------------------------------------------------------
+# Researching the subject of a task request
+# ---------------------------------------------------------------
+from scoring import subject_of_task
+
+
+def test_regression_zyntrix_subject_is_extracted():
+    """
+    The pipeline searched "digital marketing campaign plan for Zyntrix 400" and
+    got LinkedIn profiles and academic papers. The subject search returns the
+    manufacturer's own product page as the first result.
+    """
+    q = ("can you see Zyntrix 400 of vitalis health and help to plan the online "
+         "digital marketing campaign for that product")
+    subject = subject_of_task(q, "Zyntrix 400").lower()
+    assert "zyntrix 400" in subject
+    assert "vitalis" in subject and "health" in subject
+    # The task wording must be gone, or the search finds marketing advice again.
+    for noise in ("campaign", "marketing", "digital", "plan", "help"):
+        assert noise not in subject
+
+
+def test_brand_name_survives_pronoun_stripping():
+    """'we' is a pronoun but can also be part of a brand name."""
+    assert "we" in subject_of_task("plan a campaign for we care labs", None).lower()
+
+
+def test_subject_words_are_deduplicated():
+    subject = subject_of_task("create a campaign for NAT B product for vitalishealth", "NAT B")
+    assert subject.lower().count("nat") == 1
+
+
+def test_subject_never_comes_back_empty():
+    """An empty search query would silently retrieve nothing."""
+    for q in ("write me a plan", "create a strategy", "help"):
+        assert len(subject_of_task(q, None)) >= 3
+
+
+@pytest.mark.parametrize("bad", [None, "", 123])
+def test_degenerate_subject_input(bad):
+    assert subject_of_task(bad, "Fallback") == "Fallback"
+
+
+# ---------------------------------------------------------------
+# Search queries: what a DOCUMENT contains, not what the user typed
+# ---------------------------------------------------------------
+# Live failure: "why there are no job calls in year 2026?" produced the search
+# query "why are there no job calls in 2026", which Google matched literally and
+# answered with a Missouri state jobs board, an SSA disability page and an
+# Oracle recruiting portal. Every result failed the relevance gate, so the
+# answer fell through to generic general-knowledge advice.
+
+from scoring import fix_query_year, is_time_sensitive
+
+
+def test_an_invented_stale_year_is_removed():
+    """
+    Models date-stamp queries from their training data. Measured with today at
+    2026: "why are startups not raising funding anymore" produced
+    "startup funding decline reasons 2024". A stale year returns stale pages,
+    which the relevance gate then discards — the same dead end as no search,
+    reached more expensively.
+    """
+    assert fix_query_year("startup funding decline reasons 2024",
+                          "why are startups not raising funding anymore",
+                          current_year=2026) == "startup funding decline reasons"
+
+
+def test_a_year_the_user_asked_for_is_always_kept():
+    """"The 2011 World Cup" is a legitimate historical query."""
+    out = fix_query_year("India world cup 2011 squad",
+                         "who was in the 2011 world cup squad", current_year=2026)
+    assert "2011" in out
+
+
+def test_the_current_year_is_kept():
+    out = fix_query_year("hiring slowdown 2026 trends",
+                         "why no job calls in 2026", current_year=2026)
+    assert "2026" in out
+
+
+def test_an_adjacent_year_is_kept():
+    """Late-year questions legitimately reach into the next year."""
+    assert "2025" in fix_query_year("job market 2025 outlook",
+                                    "what is the job market like", current_year=2026)
+
+
+def test_empty_query_is_safe():
+    assert fix_query_year("", "anything") == ""
+
+
+def test_year_guard_did_not_break_time_sensitivity():
+    """
+    Regression: the new year pattern was first written under the name already
+    used by is_time_sensitive, whose capturing group then returned "20" instead
+    of "2026" — silently disabling the check that decides whether a question
+    needs fresh data at all.
+    """
+    assert is_time_sensitive("best mutual funds in 2026", current_year=2026)
+    assert not is_time_sensitive("who won the 2011 world cup", current_year=2026)
