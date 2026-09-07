@@ -407,3 +407,50 @@ def test_same_subject_falls_back_to_overlap_when_nothing_is_named():
     assert same_subject("how do i stay healthy", "how can i stay healthy")
     assert not same_subject("plan a campaign for zyntrix",
                             "plan a campaign for hepalin")
+
+
+# --- Substance: concrete vs. on-topic-but-empty ---------------------------
+# A cross-encoder rates "Freelancing can be a great way to earn money while you
+# travel" as highly relevant to a question about earning money while
+# travelling, and it says nothing. Eight chunks like that produce a listicle,
+# because a listicle is all the evidence supports.
+
+from retrieval import substance_score  # noqa: E402
+
+FILLER = ("Freelancing can be a great way to earn money while you travel. "
+          "There are many options available and much more to explore.")
+CONCRETE = ("Teach English online via Cambly or italki; rates run $10-22/hour "
+            "and most require a TEFL certificate, which takes about 120 hours.")
+
+
+def test_concrete_passages_outscore_filler():
+    assert substance_score(CONCRETE) > substance_score(FILLER)
+
+
+def test_pure_filler_scores_zero():
+    assert substance_score(FILLER) == 0.0
+    assert substance_score("One of the best ways is to be creative. "
+                           "The possibilities are endless!") == 0.0
+
+
+def test_figures_drive_the_score():
+    assert substance_score("Seasonal fruit picking pays AUD 25/hour and runs "
+                           "for 3 months across the harvest season.") > 0.3
+
+
+def test_seo_filler_is_penalised_even_with_a_figure():
+    """Content farms open with 'there are many ways to' and follow with nothing."""
+    padded = ("There are many ways to earn money abroad. In this article we will "
+              "explore 10 options. Read on to find out more about each one.")
+    assert substance_score(padded) < 0.2
+
+
+def test_short_or_empty_text_is_safe():
+    assert substance_score("") == 0.0
+    assert substance_score("Yes.") == 0.0
+    assert substance_score(None) == 0.0
+
+
+def test_score_stays_in_range():
+    stuffed = "$10 20% 30kg 40km 50 hours " * 40
+    assert 0.0 <= substance_score(stuffed) <= 1.0

@@ -6,6 +6,7 @@
 #
 # Checks available per case:
 #   route            expected route: local | web | general | cache | curated
+#   route_not        route(s) that are definitely wrong, when several are OK
 #   intent           expected intent_type from scoring.INTENT_TYPES
 #   must_contain     every string must appear (case-insensitive)
 #   must_contain_any at least one must appear
@@ -65,8 +66,13 @@
     Names a specific recent month. Must be recognised as time-sensitive and go
     to the web, not answered from a static corpus. Previously classified as
     attribute_lookup with attribute='which' and answered locally.
+
+    Uses `route_not` rather than `route: web`: if every fetch tier fails on the
+    day, falling back to general knowledge is correct (invariant 26). The thing
+    that must never happen is answering a question about a specific recent
+    month from the static corpus.
   expect:
-    route: web
+    route_not: [local, cache]
     max_seconds: 120
 
 - id: vitamin_comparison
@@ -152,8 +158,15 @@
     medicine. Two fixes: off-topic local context now falls through to the WEB
     rather than to general knowledge, and a task request researches its SUBJECT
     ("Gofen 400 Mega We Care") rather than its task wording.
+
+    NOTE on `route`: this deliberately does NOT pin a route any more. It
+    originally required `web`, because the product was absent from the corpus
+    and going to the web was the only way to learn what it is. Once the
+    catalogue was indexed, answering LOCALLY became both correct and faster,
+    and the case started failing for doing the right thing. What must hold is
+    that the answer describes the REAL product — pinning the route tested the
+    corpus, not the pipeline.
   expect:
-    route: web
     intent: task_request
     min_sources: 2
     min_chars: 1200
@@ -188,3 +201,75 @@
     min_chars: 1000
     must_contain_any: ["tell me if you meant", "Nat C"]
     max_seconds: 120
+
+# ---------------------------------------------------------------
+# Failures observed 2026-09-03. Each one shipped a bad answer to a
+# real user question; these exist so they cannot come back quietly.
+# ---------------------------------------------------------------
+
+- id: advisory_page_improvements
+  question: >
+    what UI / UX principles or any feature or functionality we can add on this page
+    https://www.megawecare.com/products/liver-care/livolin-forte we can do so that
+    user can engage with us and give first party data
+  why: >
+    Answered "the provided sources do not contain information on UI/UX
+    principles" — the page was fetched and the question was clear. A product
+    page never discusses its own design, so the strict grounding contract does
+    not fit an advisory question. Invariants 57-58.
+  expect:
+    route: site
+    intent: advice_request
+    must_not_contain: ["do not contain", "does not contain", "not contain any",
+                       "no specific", "sources do not"]
+    min_chars: 700
+    max_seconds: 90
+
+- id: negative_premise_search_query
+  question: "why there are no job calls in year 2026?"
+  why: >
+    search_query was the question restated, so Google returned a state jobs
+    board and an SSA disability page; everything failed the relevance gate and
+    the answer fell through to generic advice. The query must use document
+    vocabulary and search the positive topic. Invariants 62-63.
+  expect:
+    # `route` and `min_sources` are deliberately NOT pinned. Both depend on
+    # whether live sites respond on the day: measured on one run the fetch
+    # tiers returned 0/2 usable pages (both rejected as boilerplate,
+    # ScrapingBee +0, Playwright +0) and the pipeline correctly fell back to
+    # general knowledge — invariant 26 behaviour, not a regression. Asserting
+    # them makes the suite flaky, and a flaky suite gets ignored, which is the
+    # same failure as a check that cries wolf. What this case actually tests is
+    # that the SEARCH QUERY uses document vocabulary instead of restating the
+    # question, and the generic-advice markers below are what caught that.
+    route_not: [local, cache]
+    must_not_contain: ["broaden your search", "Attend virtual or in-person events"]
+    min_chars: 300
+    max_seconds: 90
+
+- id: broad_howto_must_synthesise
+  question: "how to make money while travelling?"
+  why: >
+    Returned ten obvious bullets with no figures and no ordering, opening with
+    the preamble "You'll get a concise list of practical ways to earn income on
+    the road". Sources for a broad question are listicles; copying them out
+    produces a listicle. Invariants 64-66.
+  expect:
+    must_not_contain: ["You'll get", "You will get", "Here's a list",
+                       "In this answer", "This guide will"]
+    must_contain_any: ["$", "per hour", "per word", "per month", "hour"]
+    min_chars: 500
+    max_seconds: 90
+
+- id: generic_topic_no_false_siblings
+  question: "UI design principles in 2026?"
+  why: >
+    Entity resolved to "UI", every slug containing "ui" was announced as a
+    sibling product, and the answer opened by telling the reader the brand
+    "also has UI UX Design Principles Powered BY AI IN 2026" — for a brand that
+    does not exist. Invariant 55.
+  expect:
+    must_not_contain: ["this brand also has", "The answer below is about",
+                       "tell me if you meant one of the others"]
+    min_chars: 300
+    max_seconds: 90

@@ -77,7 +77,14 @@ _SHAPES = {
     ),
     "how_to": (
         "SHAPE — Procedure:\n"
-        "- One line on what the reader will end up with.\n"
+        # NOT "one line on what the reader will end up with" — that invited a
+        # meta-sentence and produced "You'll get a concise list of practical
+        # ways to earn income while on the road" as the opening line of an
+        # answer, directly contradicting the VOICE rule against preambles. A
+        # shape rule beats a voice rule because it is more specific, so the
+        # shape must not ask for something the voice rules forbid.
+        "- Open with the single most effective approach and what it actually takes, "
+        "not with a description of the list that follows.\n"
         "- Then numbered steps, each starting with a verb, each independently actionable.\n"
         "- Note prerequisites before step 1 and common pitfalls inline where they apply.",
         1800,
@@ -253,7 +260,20 @@ _VOICE_RULES = (
     "('it is important to note'), no enthusiasm markers.\n"
     "- Bold the specific figures and names a reader is scanning for.\n"
     "- Length follows the question. A one-fact question gets one or two sentences; do not "
-    "pad it to look thorough."
+    "pad it to look thorough.\n"
+    # The sources for a broad question are usually listicles, and copying them
+    # out produces a listicle. Observed on "how to make money while travelling":
+    # ten obvious bullets, no figures, no ordering, with paid-survey apps given
+    # the same weight as freelancing. Every item was in the sources; the answer
+    # was still worthless, because the reader could have read the sources.
+    "- SYNTHESISE, do not relist. Merge what several sources repeat into one item, and "
+    "order by what actually works, not by the order the sources gave.\n"
+    "- Carry the specifics across: where a source gives a figure, a rate, a timeframe or "
+    "a requirement, put it in the answer. An item with no concrete detail attached is "
+    "one the reader cannot act on.\n"
+    "- Say which options are marginal. If the sources list something that pays very "
+    "little, needs rare skills, or rarely works, say so rather than presenting every "
+    "option as equally viable — a list that ranks nothing has done none of the work."
 )
 
 _REALTIME_RULES = (

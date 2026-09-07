@@ -58,7 +58,8 @@ from llm import QuotaExceeded, quota_message, create as _create, chat as _chat
 from grounding import check_grounding, grounding_note
 from retrieval import (BM25, reciprocal_rank_fusion, lexical_query_terms,
                        resolve_followup, strip_header, contextualize,
-                       contains_term, casing_variants)
+                       contains_term, casing_variants, substance_score,
+                       name_tokens)
 from knowledge_graph import build_kg_context_for_query
 import feedback
 
@@ -362,6 +363,19 @@ def combined_rerank(query: str, q_emb: np.ndarray, docs: List[Document],
             sem_scores = np.zeros(len(texts))
 
     final = alpha * _normalize(sem_scores) + (1.0 - alpha) * _normalize(lex_scores)
+
+    # Break ties towards the CONCRETE passage. Relevance and substance are
+    # different properties and only the first is scored above: a cross-encoder
+    # rates "Freelancing can be a great way to earn money while you travel" as
+    # highly relevant to a question about earning money while travelling, and
+    # it says nothing. Eight chunks like that produce a listicle, because a
+    # listicle is all the evidence supports. Weighted small on purpose — this
+    # orders passages that are already on topic, it never promotes an
+    # off-topic one (invariant 25 still owns the relevance decision).
+    if config.SUBSTANCE_WEIGHT > 0:
+        subs = np.array([substance_score(t) for t in texts], dtype=float)
+        final = final + config.SUBSTANCE_WEIGHT * subs
+
     return [docs[i] for i in np.argsort(final)[::-1]]
 
 
@@ -686,8 +700,35 @@ def _sanitize_citations(gen: Generator[str, None, None],
         href = url if "://" in url else f"https://{url}"
         return f" ([{_domain_of(url)}]({href}))"
 
+    def _strip_bare_urls(text: str) -> str:
+        """
+        Drop a URL written in prose that was never retrieved.
+
+        Everything above only inspects URLs inside brackets, so a bare address
+        mid-sentence was never checked at all. Caught by the eval: a campaign
+        plan cited `https://shorturl.at/U5LZI` — a link shortener the pipeline
+        has never fetched, invented wholesale and printed as though it were a
+        source. A confident citation to a page that was never read is the
+        failure mode that costs the most trust (invariant 68), and a shortener
+        is the worst version of it: the reader cannot even see where it goes.
+        """
+        if not allowed:
+            return text
+
+        def _keep(m: "re.Match") -> str:
+            url = m.group(0).rstrip(".,;:)")
+            key = _url_key(url)
+            if any(key == a or key.startswith(a) or a.startswith(key) for a in allowed):
+                return m.group(0)
+            logging.debug(f"Dropped bare fabricated URL: {url!r}")
+            # Leave the sentence readable rather than a dangling fragment.
+            return m.group(0)[len(url):]
+
+        return _URL_RE.sub(_keep, text)
+
     buf = ""          # text held back inside an open bracket, including the bracket
     closing = None    # the closing char we are waiting for
+    tail = ""         # a possible partial URL straddling this chunk boundary
 
     for piece in gen:
         if not piece:
@@ -710,10 +751,116 @@ def _sanitize_citations(gen: Generator[str, None, None],
                     out.append(buf)
                     buf, closing = "", None
         if out:
-            yield "".join(out)
+            # A URL can straddle chunk boundaries, so hold back the text after
+            # the last whitespace until we know the token is complete.
+            chunk = tail + "".join(out)
+            cut = max(chunk.rfind(" "), chunk.rfind("\n"))
+            if cut == -1 or len(chunk) - cut > _MAX_BRACKET_SPAN:
+                emit, tail = chunk, ""
+            else:
+                emit, tail = chunk[:cut + 1], chunk[cut + 1:]
+            if emit:
+                yield _strip_bare_urls(emit)
 
+    if tail:
+        yield _strip_bare_urls(tail)
     if buf:
-        yield buf
+        yield _strip_bare_urls(buf)
+
+
+# How much of the opening to hold back while deciding whether an answer is
+# really a refusal. Long enough that a genuine answer clears it easily, short
+# enough that the delay before the first visible token stays imperceptible.
+_REFUSAL_PEEK_CHARS = 320
+
+_REFUSAL_RE = re.compile(
+    r"(?:do(?:es)?\s+not\s+contain|don'?t\s+contain|doesn'?t\s+contain"
+    r"|no\s+(?:evidence|information|specific|details?|data)\b"
+    r"|not\s+(?:listed|mentioned|found|detailed|available|provided)\s+in"
+    r"|could\s+not\s+find|unable\s+to\s+find|nothing\s+in\s+the\s+(?:sources|context))",
+    re.IGNORECASE,
+)
+
+# The answer telling the reader that the retrieved pages do NOT support the
+# question. Distinct from _REFUSAL_RE: this can open a perfectly good answer
+# that then corrects the premise and answers the real question (invariant 27),
+# so it must not trigger a re-generation — but the pages it just disclaimed
+# must not be presented as that answer's provenance either.
+_DISCLAIMS_SOURCES_RE = re.compile(
+    r"(?:not\s+(?:established|supported|substantiated|confirmed|addressed|discussed)"
+    r"|no\s+(?:evidence|support|basis|information))"
+    r"[^.\n]{0,60}?(?:in|by|from)\s+the\s+(?:provided\s+|retrieved\s+|given\s+)?"
+    r"(?:sources?|context|pages?|documents?|data)",
+    re.IGNORECASE,
+)
+
+
+def _disclaims_its_sources(text: str) -> bool:
+    """
+    Does the answer's OPENING say the retrieved pages do not support the question?
+
+    Observed: asked why "girls" like momos, query-driven indexing had filled the
+    corpus with pages sharing those words — a grief blog, a psychiatry residency
+    page, a short story called "Frozen Momos". The answer correctly opened "the
+    assumption ... is not established in the provided sources" and then answered
+    the real question well — while eight irrelevant URLs were attached to it as
+    provenance. Invariant 26 is explicit that those must be cleared: presenting
+    pages the answer has just disowned is worse than showing none, because it
+    invites the reader to trust them.
+
+    Only the opening counts. A long answer that notes a gap in passing is still
+    grounded in what it did use.
+    """
+    opening = (text or "").strip()[:_REFUSAL_PEEK_CHARS]
+    return bool(_DISCLAIMS_SOURCES_RE.search(opening))
+
+
+def _looks_like_refusal(text: str) -> bool:
+    """
+    Is this the model reporting that the sources fail, rather than answering?
+
+    Only consulted on a SHORT answer. A long answer that happens to mention a
+    gap somewhere is still an answer; a two-line "the sources do not contain
+    this" is not, and shipping it wastes the reader's question entirely.
+    """
+    body = (text or "").strip()
+    if not body or len(body) > _REFUSAL_PEEK_CHARS:
+        return False
+    return bool(_REFUSAL_RE.search(body))
+
+
+def _kg_sources(kg_doc: Optional[Document], answer: str = "") -> List[str]:
+    """
+    The pages the graph's facts came from, so a KG answer can be checked.
+
+    The graph records a source per triple; without surfacing them the answer is
+    unverifiable and any URL it mentions looks fabricated. `answer` is scanned
+    too because the KG renders its provenance INTO the sentence ("primarily
+    sourced from: https://..."), and that URL is the real source — dropping it
+    left the eval seeing a citation with zero sources recorded.
+    """
+    urls: List[str] = _URL_RE.findall(answer or "")
+    if kg_doc is None:
+        return _dedupe_urls(urls)
+    meta = getattr(kg_doc, "metadata", None) or {}
+    for key in ("source", "sources"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.startswith("http"):
+            urls.append(val)
+        elif isinstance(val, (list, tuple)):
+            urls += [u for u in val if isinstance(u, str) and u.startswith("http")]
+    urls += _URL_RE.findall(getattr(kg_doc, "page_content", "") or "")
+    return _dedupe_urls(urls)
+
+
+def _dedupe_urls(urls: List[str]) -> List[str]:
+    seen, out = set(), []
+    for u in urls:
+        k = _url_key(u)
+        if k and k not in seen:
+            seen.add(k)
+            out.append(u)
+    return out
 
 
 def _context_is_relevant(query: str, docs: List[Document],
@@ -830,6 +977,12 @@ def _synthesize(query: str, context: List[Document], intent_type: str = "open_qu
     context_block, sources = _build_context_block(context, budget=budget)
     logging.info(f"Context: {len(context_block)} chars (budget {budget}), "
                  f"{len(sources)} sources, intent={intent_type}, max_tokens={max_tokens}")
+    # The exact text the answer was written from. Diagnosing a wrong answer
+    # without this is guesswork: good sources plus a bad answer is a prompt
+    # problem, bad sources plus a bad answer is a retrieval problem, and the
+    # two look identical from the outside. `ask.py --chunks` prints it.
+    if stats is not None:
+        stats["context_docs"] = list(context)
     if not context_block.strip():
         yield "I could not find information to answer this question."
         return
@@ -855,10 +1008,50 @@ def _synthesize(query: str, context: List[Document], intent_type: str = "open_qu
         written: List[str] = []
         stream = _stream_answer(messages, temperature=0.05 if terse else 0.2,
                                 max_tokens=max_tokens)
+
+        # The opening is held back until we know it is not a refusal.
+        #
+        # The relevance gate can pass chunks that merely SHARE VOCABULARY with
+        # the question — query-driven indexing had filled the corpus with pages
+        # matching "girl", "psychology" and "momos" (a grief blog, an
+        # anime-feminism essay, an Instagram post), local similarity scored
+        # 0.784, and the model correctly reported that none of them answered
+        # the question. That refusal then WAS the answer: 92 characters, eight
+        # irrelevant sources attached. Invariant 26 says the honest move there
+        # is general knowledge with an explicit unsourced label, and this is
+        # the only place that can tell — the gate already said yes.
+        #
+        # Buffering just the opening keeps the swap possible without giving up
+        # streaming: once the text is clearly an answer it is flushed and the
+        # rest streams straight through.
+        held, decided = "", False
         for piece in _sanitize_citations(_drop_leaked_reasoning(stream), allowed_urls=sources):
+            if not decided:
+                held += piece
+                if len(held) < _REFUSAL_PEEK_CHARS:
+                    continue
+                decided = True
+                written.append(held)
+                produced = True
+                yield held
+                held = ""
+                continue
             produced = True
             written.append(piece)
             yield piece
+
+        if not decided and held:
+            # The whole answer fit inside the peek window — short, and short is
+            # what a refusal looks like.
+            if _looks_like_refusal(held):
+                logging.info("Sources produced only a refusal; answering from "
+                             "general knowledge instead (invariant 26).")
+                _fall_back_to_general_knowledge()
+                yield from _answer_from_general_knowledge(query, intent_type)
+                return
+            produced = True
+            written.append(held)
+            yield held
         if not produced:
             yield ("I retrieved relevant pages but could not turn them into an answer. "
                    "Please try rephrasing the question.")
@@ -868,6 +1061,16 @@ def _synthesize(query: str, context: List[Document], intent_type: str = "open_qu
         # This is the only safeguard that inspects the finished answer; the rest
         # all act beforehand, which is how invented ingredients and markets got
         # through. Free: string matching, no model call.
+        # An answer that opens by disowning its sources must not carry them as
+        # provenance (invariant 26). The premise correction itself is correct
+        # and stays — what is wrong is the eight irrelevant URLs attached to it,
+        # which invite the reader to go and trust them.
+        if stats is not None and _disclaims_its_sources("".join(written)):
+            logging.info("Answer disclaims its sources; clearing provenance.")
+            stats["sources"] = []
+            stats["pages_read"] = 0
+            stats["route"] = "general"
+
         if config.GROUNDING_CHECK_ENABLED:
             try:
                 # For a question that asked what to ADD or CHANGE, only figures
@@ -877,9 +1080,23 @@ def _synthesize(query: str, context: List[Document], intent_type: str = "open_qu
                 # page-improvement answer at 33%, flagging "dosage",
                 # "instructions" and "interactive". Invented FIGURES about a
                 # real product stay in scope: invariant 39 does not relax.
+                # Terms are only worth checking when the answer is about a
+                # NAMED subject the sources describe — that is where an
+                # invented ingredient, market or approval does real damage
+                # (invariant 39). On a general question like "how to make money
+                # while travelling" there is no subject to misrepresent, and
+                # the term check flags ordinary English instead: `marketable`,
+                # `freelance`, `graphic`, `design`. Figures stay checked in
+                # every case, because a fabricated rate is a fabricated rate.
+                # Detected structurally from the question itself (invariant 51)
+                # rather than plumbed through: a capital mid-sentence, a digit,
+                # or a URL host. Needs no new parameter and stays consistent
+                # with how every other name decision in the project is made.
+                named_subject = bool(name_tokens(query))
                 report = check_grounding(
                     "".join(written), context_block,
-                    advisory=intent_type in prompts.ADVISORY_INTENTS)
+                    advisory=(intent_type in prompts.ADVISORY_INTENTS
+                              or not named_subject))
                 if stats is not None:
                     stats["grounding"] = round(report["ratio"], 2)
                     stats["unverified"] = report["unsupported"][:10]
@@ -1783,9 +2000,19 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
 
     if kg_direct and intent_type == "attribute_lookup":
         logging.info("[KG] Direct attribute answer.")
-        s.update({"route": "knowledge-graph", "elapsed": time.time() - t_start})
-        cache_set_answer(query, kg_direct)
-        yield kg_direct
+        # The graph stores the page each triple came from, and that URL ends up
+        # in the answer text. Yielding it raw bypassed _sanitize_citations
+        # entirely, so this path emitted a citation while recording ZERO
+        # sources — the answer looked sourced and the UI showed nothing to
+        # check it against. Caught by the eval. Every path that can emit a URL
+        # must go through the sanitizer and must declare its sources.
+        kg_sources = _kg_sources(kg_doc, kg_direct)
+        s.update({"route": "knowledge-graph", "sources": kg_sources,
+                  "pages_read": len(kg_sources), "elapsed": time.time() - t_start})
+        cleaned = "".join(_sanitize_citations(iter([kg_direct]),
+                                              allowed_urls=kg_sources))
+        cache_set_answer(query, cleaned)
+        yield cleaned
         return
 
     # --- Routing ---------------------------------------------------------

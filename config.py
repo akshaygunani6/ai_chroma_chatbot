@@ -196,6 +196,16 @@ LEXICAL_RETRIEVAL_K = int(os.getenv("LEXICAL_RETRIEVAL_K", 20))
 # words that are genuinely everywhere, not to second-guess the ranking.
 LEXICAL_MAX_DF = float(os.getenv("LEXICAL_MAX_DF", 0.40))
 
+# Tie-break weight towards CONCRETE passages in reranking. Relevance and
+# substance are different properties: a cross-encoder rates "X can be a great
+# way to earn money while travelling" as highly relevant to a question about
+# earning money while travelling, and it carries no information. Feed eight
+# such chunks to the model and it writes a listicle, because a listicle is all
+# the evidence supports. Deliberately SMALL — this reorders passages that are
+# already on topic; it must never promote an off-topic one over a relevant one,
+# which remains the cross-encoder's decision (invariant 25). Set 0 to disable.
+SUBSTANCE_WEIGHT = float(os.getenv("SUBSTANCE_WEIGHT", 0.12))
+
 # Build knowledge-graph triples while indexing. One LLM call PER PAGE, so a
 # bulk run of 200 pages is 200 calls against a 200,000 token daily cap — enough
 # to leave nothing for answering questions. Turn it off for the initial load of

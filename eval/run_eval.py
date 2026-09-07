@@ -147,6 +147,19 @@ def case_checks(answer: str, stats: dict, expect: dict) -> list:
     if "route" in expect and stats.get("route") != expect["route"]:
         failures.append(f"route={stats.get('route')} expected {expect['route']}")
 
+    # `route_not` instead of `route` where more than one outcome is acceptable
+    # but one is definitely wrong. Live fetching is not deterministic — measured
+    # on one run, every tier returned 0 usable pages and the pipeline correctly
+    # fell back to general knowledge (invariant 26). Pinning `route: web` there
+    # fails the suite for behaving properly, and a suite that cries wolf gets
+    # ignored. What a time-bound question must NEVER do is answer from the
+    # static local corpus, and that is what this expresses.
+    forbidden = expect.get("route_not")
+    if forbidden:
+        forbidden = [forbidden] if isinstance(forbidden, str) else list(forbidden)
+        if stats.get("route") in forbidden:
+            failures.append(f"route={stats.get('route')} is forbidden for this case")
+
     if "intent" in expect and stats.get("intent") != expect["intent"]:
         failures.append(f"intent={stats.get('intent')} expected {expect['intent']}")
 

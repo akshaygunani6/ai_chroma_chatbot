@@ -208,3 +208,43 @@ def test_url_key_normalizes_equivalent_urls(a, b):
 
 def test_url_key_distinguishes_different_pages():
     assert url_key("https://example.com/a") != url_key("https://example.com/b")
+
+
+# ---------------------------------------------------------------
+# Bare URLs in prose were never checked at all
+# ---------------------------------------------------------------
+# Caught by the eval: a campaign plan cited https://shorturl.at/U5LZI — a link
+# shortener the pipeline has never fetched, invented and printed as a source.
+# The sanitizer only inspected URLs inside brackets, so a bare address
+# mid-sentence passed through untouched.
+
+ALLOWED = ["https://www.example.com/products/x"]
+
+
+def test_a_bare_fabricated_url_is_dropped():
+    out = run(["Landing page: https://shorturl.at/U5LZI for signups."],
+              allowed=ALLOWED)
+    assert "shorturl.at" not in out
+    assert "Landing page:" in out
+
+
+def test_a_bare_retrieved_url_survives():
+    out = run([f"See {ALLOWED[0]} for details."], allowed=ALLOWED)
+    assert "example.com/products/x" in out
+
+
+def test_a_bare_url_split_across_chunks_is_still_checked():
+    """Streaming splits tokens anywhere; a URL must not escape by straddling."""
+    out = run(["Visit https://shor", "turl.at/ABC123 now."], allowed=ALLOWED)
+    assert "shorturl.at" not in out
+
+
+def test_bare_url_stripping_is_off_without_allowed_urls():
+    """With nothing to check against, dropping every URL would be wrong."""
+    out = run(["See https://anything.example/page"], allowed=None)
+    assert "anything.example" in out
+
+
+def test_prose_stays_readable_after_a_url_is_removed():
+    out = run(["Book a call at https://fake.example/x and confirm."], allowed=ALLOWED)
+    assert "Book a call at" in out and "and confirm." in out

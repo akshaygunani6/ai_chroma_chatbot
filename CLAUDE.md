@@ -24,7 +24,7 @@ customer, any sector, any country. Customer-specific facts live in the environme
 Zyntrix 400, Hepalin Forte, Nova C — so no real brand is baked into the suite. See
 invariant 52.
 
-* `tests/` — 654 unit tests over the pure logic (scoring, prompts, citations, cache, extraction, MMR, intent guards, normalization, BM25/RRF/contextual headers). No model stack, no network, runs in ~10s.
+* `tests/` — 742 unit tests over the pure logic (scoring, prompts, citations, cache, extraction, MMR, intent guards, normalization, BM25/RRF/contextual headers). No model stack, no network, runs in ~10s.
 * `eval/` — the golden question set, run against the **real** pipeline. `tests/` proves a function behaves; `eval/` proves the assistant answers well. Both are needed: every quality bug in this project was invisible to unit tests.
 
 ## Commands
@@ -62,6 +62,18 @@ streamlit run streamlit_app.py
 python eval/run_eval.py                    # all cases
 python eval/run_eval.py --only momos       # one case, while iterating
 python eval/run_eval.py --no-cache --json eval/report.json
+python eval/run_eval.py --cases eval/cases.acme.yaml   # a deployment's own set
+
+# Turn user downvotes into regression cases, so the suite grows from real usage
+# rather than from someone happening to notice. Writes to a separate file.
+python eval/from_feedback.py --dry-run
+python eval/from_feedback.py
+
+# Diagnose ONE answer: shows route, intent, sources, grounding and which stage
+# is at fault. Use this before editing a prompt — most "bad prompt" reports
+# turn out to be retrieval or a stale cache entry.
+python ask.py "why there are no job calls in 2026?"
+python ask.py "..." --fresh --chunks --trace
 
 # Offline indexer — populates Chroma + the knowledge graph
 python indexer.py --query "some topic"          # one search, index results
@@ -105,6 +117,44 @@ No fine-tuning. Four layers, all in place:
 4. **Source reliability** — `cache.record_domain_result()` records whether each fetch produced readable content, and `_rerank_search_results` demotes domains with a proven failure rate. Unknown domains are never penalised (a new source must not be punished for being new), and it takes `DOMAIN_MIN_ATTEMPTS` attempts before any opinion forms. Authority cannot be inferred from relevance, so `config.TRUSTED_DOMAINS` states it explicitly — extend that set per deployment; it is the main lever for "answer from sources my client trusts".
 
 `feedback.py` also logs every interaction to `data/interactions.jsonl` and ratings to `data/feedback.jsonl`; `failing_topics()` turns downvotes into an indexing worklist.
+
+5. **Downvotes become regression cases.** `python eval/from_feedback.py` reads those
+two logs and writes golden-set cases into `eval/cases.from_feedback.yaml` (never into
+`cases.yaml` — generated cases are deployment data, invariant 52). Before this, every
+case existed because a human noticed a bad answer and bothered to encode it, which does
+not scale and does not survive anyone leaving.
+
+A generated case cannot know the RIGHT answer — nobody recorded one — so it asserts
+precisely how this answer FAILED: refused, too short, cited nothing, opened with a
+preamble, too slow. That is what a regression case is for. Cases with no detectable
+defect are emitted with `TIGHTEN THIS CASE` in the `why`, rather than pretending to
+check something. Re-runs are idempotent: a question already covered in either file is
+skipped, whitespace-normalised.
+
+    python eval/from_feedback.py --dry-run
+    python eval/run_eval.py --cases eval/cases.from_feedback.yaml
+
+### Diagnosing a bad answer
+
+`python ask.py "<question>"` prints the answer plus the trail that produced it:
+detected names and lexical keys, intent, route, top local similarity, sources,
+grounding ratio, and a "what to look at" verdict. `--fresh` bypasses the answer
+cache (a cached answer hides the bug that produced it), `--chunks` prints the
+retrieved text, `--trace` shows the pipeline's own routing and fetch log.
+
+The point is that the failure modes are indistinguishable from the outside and
+have completely different fixes:
+
+| Symptom | Actual stage at fault |
+|---|---|
+| Wrong answer, good sources | prompt / answer shape |
+| Wrong answer, off-topic sources | search query or ranking |
+| Vague answer, no sources | fetching (or the query returned nothing) |
+| "the sources do not contain this" | grounding contract vs. intent (inv. 57) |
+| Answer contradicts a fix you just made | it was served from cache — use `--fresh` |
+
+Every real fix in this project started from that trail. Reach for it before
+changing a prompt: most "bad prompt" reports have turned out to be retrieval.
 
 ## Architecture
 
@@ -280,7 +330,13 @@ These encode bugs that were already found and fixed. Re-introducing them does no
 61. **Ask a clarifying question only where guessing is genuinely worse than asking.** `scoring.clarifying_question()` fires only when the user wants something produced or recommended AND there is no subject anywhere — no entity, no URL, no capitalised name, nothing on topic in the corpus. With any subject in hand, state an assumption and deliver: a clarifying question the user could have been spared reads as evasion, and this product's whole problem has been answers that do not answer.
 62. **`search_query` is the text a DOCUMENT contains, never the user's question reworded.** A search engine matches documents, not questions. "why there are no job calls in year 2026?" produced the query `why are there no job calls in 2026`, which returned a Missouri state jobs board, an SSA disability page and an Oracle recruiting portal; every result failed the relevance gate and the answer fell through to generic general-knowledge advice. Three rules, all in the intent prompt: drop question framing; use the CONVENTIONAL term rather than the user's wording (measured — `job calls 2026` returns EU *funding* calls and a film hotline, while `hiring slowdown 2026 job market trends` returns BambooHR's State of Hiring, the Fed and Goldman Sachs); and for a question about something ABSENT, MISSING or NOT WORKING, search the POSITIVE topic plus an analysis word, because nothing is written about an absence. Verified to generalise on held-out phrasings, with lookups unaffected. **Naive stripping is not the fix** — it made this query worse.
 63. **Never let a model put a year in a search query.** With today at 2026, `gpt-oss` date-stamped queries `2024` from its training data on questions that named no year at all. Stale year, stale pages, relevance gate discards them: the same dead end as no search, reached more expensively. The intent prompt now carries today's date, and `scoring.fix_query_year()` deterministically strips any year the user did not ask for that is more than a year off — a year the USER gave is always kept, because "the 2011 World Cup" is a legitimate historical query. Note `_ANY_YEAR_RE` is deliberately named apart from `_YEAR_RE`: reusing that name shadowed the 20xx-only pattern `is_time_sensitive` depends on, whose capturing group then returned "20" instead of "2026", silently disabling the freshness check itself.
-64. **Never emit a citation that was not retrieved.** Streamed answers go through `_sanitize_citations`, which drops placeholder brackets (`[source]`, `[1]`, `【source】`) and — when given `allowed_urls` — any URL that is not among the actually-retrieved sources. Both failure modes were observed live from `gpt-oss-120b`: it emitted `【source】`, and after that was tightened it cited `vitalishealth.com` when the only retrieved page was a `facebook.com` URL. A confident citation to a page that was never read is worse than no citation. Keep passing `allowed_urls` at every call site.
+64. **A shape rule beats a voice rule, so a shape must never ask for what the voice rules ban.** `_VOICE_RULES` says "never open with a preamble or a summary of what you are about to say"; the `how_to` shape said "one line on what the reader will end up with". The more specific instruction won, and the answer opened "You'll get a concise list of practical ways to earn income while on the road." When adding a shape, check it against the voice block.
+65. **An answer that relists its sources has done none of the work.** The sources for a broad question are usually listicles, and copying them out produces a listicle: "how to make money while travelling" returned ten obvious bullets, no figures, no ordering, with paid-survey apps weighted the same as freelancing. Every item was in the sources and the answer was still worthless, because the reader could have read the sources. `_VOICE_RULES` now requires merging what several sources repeat, carrying across every figure/rate/timeframe the sources give, ordering by what actually works, and saying plainly which options are marginal. Same answer, same sources, afterwards: `$10-20/hour`, `$2-40 per 1,000 views`, `$500-2,000 per event`, named platforms, ranked.
+66. **Relevance and substance are different properties, and only relevance was ever scored.** A cross-encoder rates "Freelancing can be a great way to earn money while you travel" as highly relevant to a question about earning money while travelling, and it carries no information. Feed eight such chunks to the model and it writes a listicle, because a listicle is all the evidence supports. `retrieval.substance_score()` scores figure density, mid-sentence proper nouns and SEO filler phrasing ("there are many ways to", "read on to"), and `SUBSTANCE_WEIGHT` (0.12) adds it to reranking. Deliberately small: it breaks ties between passages that are already on topic and must never promote an off-topic one, which stays the cross-encoder's decision (invariant 25).
+67. **Term-checking an answer with no named subject measures vocabulary, not honesty.** "How to make money while travelling" scored 52% grounded, flagging `marketable`, `freelance`, `graphic`, `design` — ordinary English, no product to misrepresent. The full term check earns its keep only when the question NAMES something the sources describe, which is where an invented ingredient, market or approval does real damage (invariant 39). `rag_core` decides with `retrieval.name_tokens(query)` — structural, no plumbing, consistent with invariant 51 — and falls back to figures-only otherwise. Figures are always checked: a fabricated rate is a fabricated rate.
+68. **A refusal is not an answer, and only the generator can tell.** The relevance gate can pass chunks that merely SHARE VOCABULARY with the question: query-driven indexing had filled the corpus with pages matching "girl", "psychology" and "momos" — a grief blog, an anime-feminism essay, an Instagram post — local similarity scored 0.784, the gate said yes, and the model correctly reported that none of them answered it. That refusal then WAS the answer: 92 characters with eight irrelevant sources attached. `_looks_like_refusal` inspects the opening (`_REFUSAL_PEEK_CHARS`, held back so the swap is still possible) and falls through to general knowledge per invariant 26. Only SHORT output counts — a thorough answer that notes one missing detail is still an answer.
+69. **Every path that can emit a URL must go through `_sanitize_citations` AND declare its sources.** Two leaks found by the eval, both invariant-68 violations the unit tests could not see. The knowledge-graph path yielded `kg_direct` raw, so it printed a citation while recording ZERO sources — sourced-looking answer, nothing to check it against. And the sanitizer only ever inspected URLs inside brackets, so a BARE url in prose was never checked at all: a campaign plan cited `https://shorturl.at/U5LZI`, a link shortener the pipeline has never fetched. Bare-URL stripping holds back the text after the last whitespace, because a URL splits across streaming chunks.
+70. **Never emit a citation that was not retrieved.** Streamed answers go through `_sanitize_citations`, which drops placeholder brackets (`[source]`, `[1]`, `【source】`) and — when given `allowed_urls` — any URL that is not among the actually-retrieved sources. Both failure modes were observed live from `gpt-oss-120b`: it emitted `【source】`, and after that was tightened it cited `vitalishealth.com` when the only retrieved page was a `facebook.com` URL. A confident citation to a page that was never read is worse than no citation. Keep passing `allowed_urls` at every call site.
 
 ## Remaining known issues
 

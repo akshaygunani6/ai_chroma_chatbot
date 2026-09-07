@@ -253,3 +253,33 @@ def test_a_fabricated_percentage_is_caught():
     report = check_grounding("Clinically proven 40% improvement in liver function.",
                              "Supports liver health with essential phospholipids.")
     assert any("40%" in u for u in report["unsupported"])
+
+
+# ---------------------------------------------------------------
+# Term-checking needs a named subject to be worth anything
+# ---------------------------------------------------------------
+# Live: "how to make money while travelling" scored 52% and flagged
+# `marketable`, `freelance`, `graphic`, `design`, `secure`, `project` — ordinary
+# English, none of it a fabrication. There was no product to misrepresent, so
+# the term check was measuring vocabulary, not honesty.
+
+def test_a_general_answer_is_checked_on_figures_only():
+    answer = ("Build a marketable freelance skill in graphic design and secure "
+              "remote project work paying $10-20 per hour.")
+    report = check_grounding(answer, "Freelancers earn $10-20 per hour online.",
+                             advisory=True)
+    assert report["unsupported"] == []
+
+
+def test_a_fabricated_rate_is_caught_even_on_a_general_answer():
+    report = check_grounding("Street performing reliably pays $900 per hour.",
+                             "Busking earnings are modest.", advisory=True)
+    assert any("900" in u for u in report["unsupported"])
+
+
+def test_a_named_subject_keeps_the_full_term_check():
+    """Where a real product is named, an invented ingredient still matters."""
+    report = check_grounding("Hepalin Forte contains silymarin.",
+                             "Hepalin Forte contains essential phospholipids.",
+                             advisory=False)
+    assert any("silymarin" in u.lower() for u in report["unsupported"])

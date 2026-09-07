@@ -272,6 +272,61 @@ def _name_prior(token: str, query: str) -> float:
     return score + min(len(token), 12) / 100.0
 
 
+_FIGURE_RE = re.compile(r"(?:[$€£₹]\s?\d|\b\d[\d,.]*\s?(?:%|k\b|hr|hour|day|week|month|"
+                        r"year|mg|ml|kg|km|mi\b|usd|eur|gbp|inr))", re.IGNORECASE)
+_PROPER_RE = re.compile(r"(?<![.!?]\s)(?<!^)\b[A-Z][a-zA-Z0-9]{2,}")
+_VAGUE_MARKERS = (
+    "there are many", "a variety of", "in today's world", "the possibilities are",
+    "can be a great way", "is a great way", "one of the best ways", "and much more",
+    "the sky is the limit", "endless opportunities", "read on to", "in this article",
+    "we will explore", "let's dive", "keep reading",
+)
+
+
+def substance_score(text: str) -> float:
+    """
+    How CONCRETE is this passage? 0.0 (pure filler) to 1.0 (dense with specifics).
+
+    Relevance and substance are different things, and only the first is scored
+    anywhere else. A cross-encoder happily ranks "Freelancing can be a great
+    way to earn money while you travel" as highly relevant to "how to make
+    money while travelling" — it is on topic, and it says nothing. Feed eight
+    chunks like that to a model and it writes a listicle, because a listicle is
+    all the evidence supports.
+
+    Three signals, all language-general and corpus-independent:
+
+      * FIGURES — a rate, a price, a duration, a percentage. The single
+        strongest marker that a passage carries information rather than
+        atmosphere, and the thing a reader is actually scanning for.
+      * PROPER NOUNS mid-sentence — named platforms, tools, places, orgs.
+        Specific enough to act on or verify.
+      * SEO/filler phrasing, which counts AGAINST. Content farms open with
+        "there are many ways to..." and the phrase reliably precedes nothing.
+
+    Used as a small additive term in reranking: it must never outrank
+    relevance, only break ties between passages that are equally on topic.
+    """
+    body = (text or "").strip()
+    if len(body) < 40:
+        return 0.0
+
+    words = max(len(body.split()), 1)
+    figures = len(_FIGURE_RE.findall(body))
+    propers = len(set(_PROPER_RE.findall(body)))
+
+    # Per-100-words densities, each saturating so one figure-stuffed table
+    # cannot dominate a genuinely informative paragraph.
+    fig_density = min(figures / (words / 100.0), 6.0) / 6.0
+    prop_density = min(propers / (words / 100.0), 8.0) / 8.0
+
+    low = body.lower()
+    filler = sum(1 for m in _VAGUE_MARKERS if m in low)
+    penalty = min(filler * 0.15, 0.45)
+
+    return max(0.0, min(1.0, 0.6 * fig_density + 0.4 * prop_density - penalty))
+
+
 def casing_variants(term: str) -> List[str]:
     """
     The spellings a case-SENSITIVE substring filter has to be asked about.

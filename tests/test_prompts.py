@@ -282,3 +282,80 @@ def test_task_shape_separates_assumed_numbers_from_asserted_facts():
 def test_task_shape_asks_rather_than_guesses_when_the_subject_is_unknown():
     shape = prompts.shape_for("task_request")
     assert "state the single question you need answered" in shape
+
+
+# ---------------------------------------------------------------
+# Shapes must not contradict the voice rules
+# ---------------------------------------------------------------
+def test_how_to_shape_does_not_invite_a_preamble():
+    """
+    Live failure: the how_to shape said "One line on what the reader will end
+    up with", so the answer opened "You'll get a concise list of practical ways
+    to earn income while on the road" — exactly what VOICE forbids. A shape
+    rule beats a voice rule because it is more specific, so a shape must never
+    ask for something the voice rules ban.
+    """
+    shape = prompts.shape_for("how_to")
+    assert "what the reader will end up with" not in shape
+    assert "not with a description of the list" in shape
+
+
+@pytest.mark.parametrize("intent", INTENT_TYPES)
+def test_no_shape_asks_for_a_summary_of_the_answer(intent):
+    shape = prompts.shape_for(intent).lower()
+    for banned in ("what the reader will end up with",
+                   "summarise what follows", "describe what you will"):
+        assert banned not in shape
+
+
+@pytest.mark.parametrize("intent", INTENT_TYPES)
+def test_synthesis_is_required_everywhere(intent):
+    """
+    Copying the sources out produces a listicle. Observed: ten obvious bullets,
+    no figures, no ordering, paid-survey apps weighted equally with freelancing.
+    Every item was in the sources; the answer was still worthless.
+    """
+    p = prompts.answer_system_prompt(intent, TODAY, has_sources=True)
+    assert "SYNTHESISE, do not relist" in p
+    assert "where a source gives a figure" in p.lower()
+    assert "which options are marginal" in p.lower()
+
+
+# ---------------------------------------------------------------
+# Prompt budget: rules are not free
+# ---------------------------------------------------------------
+# The binding constraint is TPM, not the context window (invariant 8). Every
+# rule added to a prompt is subtracted from the evidence the model gets to read.
+# This session added grounding contracts, synthesis rules and shape rules; the
+# task_request prompt is now ~1,559 tokens BEFORE any context. Without a guard
+# the next well-meaning rule silently starves retrieval.
+
+@pytest.mark.parametrize("intent", INTENT_TYPES)
+def test_prompt_plus_answer_plus_context_fits_under_tpm(intent):
+    import config
+    p = prompts.answer_system_prompt(intent, TODAY, has_sources=True)
+    prompt_tokens = len(p) / config.CHARS_PER_TOKEN
+    context_tokens = config.MAX_CONTEXT_CHARS / config.CHARS_PER_TOKEN
+    total = prompt_tokens + context_tokens + prompts.max_tokens_for(intent)
+    assert total <= config.LLM_TPM_LIMIT, (
+        f"{intent}: {total:.0f} tokens exceeds the {config.LLM_TPM_LIMIT} TPM cap "
+        f"(prompt {prompt_tokens:.0f} + context {context_tokens:.0f} + "
+        f"answer {prompts.max_tokens_for(intent)}). Groq rejects this with HTTP 413."
+    )
+
+
+@pytest.mark.parametrize("intent", INTENT_TYPES)
+def test_prompt_leaves_real_room_for_evidence(intent):
+    """
+    A prompt so large that little budget remains for context defeats the point:
+    the model is told at length how to answer, using almost nothing to answer
+    from. Require the evidence budget to beat the instruction budget.
+    """
+    import config
+    p = prompts.answer_system_prompt(intent, TODAY, has_sources=True)
+    prompt_tokens = len(p) / config.CHARS_PER_TOKEN
+    context_tokens = config.MAX_CONTEXT_CHARS / config.CHARS_PER_TOKEN
+    assert context_tokens > prompt_tokens, (
+        f"{intent}: instructions ({prompt_tokens:.0f} tokens) now outweigh the "
+        f"evidence budget ({context_tokens:.0f} tokens)."
+    )
