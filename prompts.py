@@ -307,9 +307,35 @@ def citation_rule(is_local: bool, has_sources: bool) -> str:
 # ---------------------------------------------------------------
 # Assembled prompts
 # ---------------------------------------------------------------
+def region_rule(region: str) -> str:
+    """
+    Tell the model which market the answer is for.
+
+    Setting Google's `gl` biases which PAGES come back; it does nothing about
+    how the answer is written. A user in India asking a question that named no
+    country got a UK answer — right topic, wrong currency, wrong regulator,
+    wrong availability. Region has to reach the prompt too, and the model must
+    say so when it cannot honour it, rather than quietly answering for
+    somewhere else.
+    """
+    if not region:
+        return ""
+    return (
+        "REGION:\n"
+        f"- The reader is in {region}. Answer for that market: its currency, "
+        "its regulators, its retailers and what is actually available there.\n"
+        "- Convert or omit figures given in another currency rather than "
+        "quoting them as if local. Name the currency on every amount.\n"
+        "- If the sources only cover a different market, say so in one clause "
+        "and give the closest applicable answer — do not silently present "
+        "another country's prices, rules or products as local.\n"
+        "- A country named in the question overrides this entirely."
+    )
+
+
 def answer_system_prompt(intent_type: Optional[str], today: str,
                          is_local: bool = False, has_sources: bool = False,
-                         realtime: bool = False) -> str:
+                         realtime: bool = False, region: str = "") -> str:
     """System prompt for grounded answer synthesis."""
     advisory = intent_type in ADVISORY_INTENTS
     role = ("You are a senior practitioner advising on the situation described by the "
@@ -330,11 +356,15 @@ def answer_system_prompt(intent_type: Optional[str], today: str,
     ]
     if realtime:
         parts += ["", _REALTIME_RULES]
+    rule = region_rule(region)
+    if rule:
+        parts += ["", rule]
     return "\n".join(parts)
 
 
 def general_knowledge_prompt(query: str, today: str,
-                             intent_type: Optional[str] = None) -> str:
+                             intent_type: Optional[str] = None,
+                             region: str = "") -> str:
     """
     Used ONLY when retrieval found nothing relevant.
 
@@ -365,7 +395,7 @@ def general_knowledge_prompt(query: str, today: str,
         "manufacture certainty.",
         "",
         shape_for(intent_type),
-    ])
+    ] + ([""] + [region_rule(region)] if region_rule(region) else []))
 
 
 def answer_user_prompt(query: str, context_block: str) -> str:

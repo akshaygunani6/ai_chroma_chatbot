@@ -514,6 +514,62 @@ _COUNTRY_HINTS = {
     "ae": ("uae", "dubai", "abu dhabi"),
 }
 
+# Display names and currencies for the codes above, so an answer can be told
+# which market it is written for rather than defaulting to a US/UK reading.
+# Extend alongside _COUNTRY_HINTS; an unknown code degrades to the bare code.
+_COUNTRY_NAMES = {
+    "in": ("India", "INR (₹)"),
+    "us": ("the United States", "USD ($)"),
+    "gb": ("the United Kingdom", "GBP (£)"),
+    "au": ("Australia", "AUD ($)"),
+    "ca": ("Canada", "CAD ($)"),
+    "sg": ("Singapore", "SGD ($)"),
+    "ae": ("the United Arab Emirates", "AED (د.إ)"),
+    "ph": ("the Philippines", "PHP (₱)"),
+    "ng": ("Nigeria", "NGN (₦)"),
+    "ke": ("Kenya", "KES (KSh)"),
+    "za": ("South Africa", "ZAR (R)"),
+    "vn": ("Vietnam", "VND (₫)"),
+    "th": ("Thailand", "THB (฿)"),
+    "id": ("Indonesia", "IDR (Rp)"),
+    "my": ("Malaysia", "MYR (RM)"),
+    "pk": ("Pakistan", "PKR (₨)"),
+    "bd": ("Bangladesh", "BDT (৳)"),
+    "de": ("Germany", "EUR (€)"),
+    "fr": ("France", "EUR (€)"),
+}
+
+
+def region_for(query: str, default: Optional[str] = None) -> Optional[str]:
+    """
+    The market this question should be answered for.
+
+    A country NAMED in the question always wins — someone in one country asking
+    about another means it, and overriding that would be worse than having no
+    default at all. Otherwise the deployment's own market (`USER_COUNTRY`)
+    applies, because most people ask about where they are without saying so.
+
+    Observed: a user in India asking a question that named no country got a UK
+    answer, because search had no region bias and the model defaulted to a
+    Western reading.
+    """
+    return detect_country(query) or (default or None) or None
+
+
+def region_description(code: Optional[str]) -> str:
+    """
+    "India (currency: INR (₹))" — the phrasing handed to the model.
+
+    Returns "" for an unknown or missing code, so the caller can omit the line
+    entirely rather than asserting a market it cannot name.
+    """
+    if not code:
+        return ""
+    name, currency = _COUNTRY_NAMES.get(code.lower(), (None, None))
+    if not name:
+        return ""
+    return f"{name} (currency: {currency})"
+
 
 _SLUG_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 # Words that appear in every product URL and say nothing about which product.

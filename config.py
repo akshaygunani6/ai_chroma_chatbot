@@ -365,9 +365,25 @@ TRUSTED_BOOST = float(os.getenv("TRUSTED_BOOST", 0.18))
 NAME_EXACT_BOOST = float(os.getenv("NAME_EXACT_BOOST", 0.30))
 
 WEB_SEARCH_RESULTS = int(os.getenv("WEB_SEARCH_RESULTS", 10))  # Google CSE caps at 10/call
-# Region bias for search (Google CSE `gl`). Left blank so it is inferred per
-# query from the wording; set it to pin every search to one market.
-SEARCH_COUNTRY = os.getenv("SEARCH_COUNTRY", "").strip().lower()
+# The market this deployment serves, as an ISO two-letter code ("in", "ke",
+# "ph", "gb"...). Most questions name no country — "which stocks are doing
+# well", "what is the price" — and with nothing set, search has no region bias
+# and the model defaults to a US/UK reading. Observed: a user in India asked a
+# question that named no country and got a UK answer.
+#
+# A country NAMED in the question always overrides this: someone in India
+# asking about the US market means it. This is only the default for the
+# (common) case where they did not say.
+#
+#   USER_COUNTRY=in
+#
+# Empty by default because the product cannot know where it is deployed.
+USER_COUNTRY = os.getenv("USER_COUNTRY", "").strip().lower()
+
+# Region bias for search (Google CSE `gl`). Falls back to USER_COUNTRY; set it
+# separately only when search should be pinned to a different market from the
+# one answers are written for.
+SEARCH_COUNTRY = os.getenv("SEARCH_COUNTRY", "").strip().lower() or USER_COUNTRY
 # Freshness filter applied only to time-bound questions (Google CSE
 # `dateRestrict`: d7 / m3 / y1). Google otherwise favours evergreen articles,
 # which cannot contain last month's figures.

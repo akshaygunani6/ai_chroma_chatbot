@@ -44,6 +44,7 @@ from factory import (
 from utils import (
     embed_query_text, embed_texts, cosine_sim, _lexical_score,
     detect_intent_full, google_search_sync, detect_country,
+    region_for, region_description,
     fetch_pages_parallel, distance_to_similarity,
     extract_urls, asks_about_whole_site, discover_site_urls, subject_of_task,
     clarifying_question,
@@ -909,8 +910,13 @@ def _answer_from_general_knowledge(query: str, intent_type: str) -> Generator[st
         return
     logging.info("Answering from general knowledge (no relevant sources found).")
     messages = [
+        # Region matters MOST here: with no sources at all, nothing but the
+        # prompt stops the model answering for whichever market its training
+        # data leans towards. This is the path that produced a UK answer for a
+        # user in India.
         {"role": "system", "content": prompts.general_knowledge_prompt(
-            query, datetime.now().strftime("%B %d, %Y"), intent_type)},
+            query, datetime.now().strftime("%B %d, %Y"), intent_type,
+            region=region_description(region_for(query, config.USER_COUNTRY)))},
         {"role": "user", "content": query},
     ]
     produced = False
@@ -987,12 +993,18 @@ def _synthesize(query: str, context: List[Document], intent_type: str = "open_qu
         yield "I could not find information to answer this question."
         return
 
+    # Which market this answer is for. Derived here from the question plus the
+    # deployment's own market rather than plumbed through every call site —
+    # same approach as name_tokens above. A country NAMED in the question wins;
+    # otherwise USER_COUNTRY applies, because most questions name no country
+    # and without it the model defaults to a US/UK reading.
     system = prompts.answer_system_prompt(
         intent_type=intent_type,
         today=datetime.now().strftime("%B %d, %Y"),
         is_local=is_local,
         has_sources=bool(sources),
         realtime=realtime,
+        region=region_description(region_for(query, config.USER_COUNTRY)),
     )
     messages = [
         {"role": "system", "content": system},
