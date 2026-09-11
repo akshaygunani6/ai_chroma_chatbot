@@ -129,3 +129,52 @@ def test_does_not_ask_when_there_is_context_to_work_from():
 def test_never_interrogates_on_a_lookup(intent):
     assert clarifying_question("what is it", intent, entity=None,
                                has_context=False) is None
+
+
+# ---------------------------------------------------------------
+# Advice needs something to be ABOUT
+# ---------------------------------------------------------------
+# `advice_request` conflated two very different questions, and only one has an
+# artifact. Live failure: "what should i do to control diabetes" was labelled
+# advice_request by the model; that intent lowers the relevance bar, so an
+# ibuprofen product page cleared it, and the shape — which opens by describing
+# "what the page does today" — produced a plan for adding a "Diabetes-Friendly
+# Lifestyle" section to a painkiller's product page. Every step was coherent;
+# the whole was absurd.
+
+from scoring import has_advice_target
+
+
+@pytest.mark.parametrize("query", [
+    "what should i do to control diabetes",
+    "how can i lose weight",
+    "what should i eat for better sleep",
+    "how do we reduce stress",
+])
+def test_personal_guidance_has_no_advice_target(query):
+    assert not has_advice_target(query)
+
+
+@pytest.mark.parametrize("query", [
+    "what can we add to this page to capture emails",
+    "how can we improve engagement on our website",
+    "what should we add to the Zyntrix page",
+    "what can we add on https://example.com/products/x",
+    "how do we improve my config",
+])
+def test_a_concrete_artifact_is_detected(query):
+    assert has_advice_target(query)
+
+
+def test_pasted_code_is_an_artifact():
+    assert has_advice_target("improve this:\nconst a = 1;\nfoo();\nbar();")
+
+
+def test_a_capitalised_question_word_is_not_a_target():
+    """"What" opening a sentence is not the name of a thing."""
+    assert not has_advice_target("What should I do about high cholesterol")
+
+
+def test_empty_input_is_safe():
+    assert not has_advice_target("")
+    assert not has_advice_target(None)

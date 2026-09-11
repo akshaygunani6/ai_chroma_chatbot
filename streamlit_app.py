@@ -136,6 +136,14 @@ ROUTE_STYLE = {
     "site":            ("badge-web",   "🔗", "Site read"),
 }
 
+# Which engine found the sources. Shown because the provider can change
+# between two otherwise identical questions — Google's free tier stops at 100
+# queries a day and the pipeline falls back to DuckDuckGo silently.
+SEARCH_PROVIDER_STYLE = {
+    "google": ("🔎", "Google"),
+    "duckduckgo": ("🦆", "DuckDuckGo"),
+}
+
 INTENT_ICON = {
     "attribute_lookup": "🎯", "fact_lookup": "🎯", "definition": "📖",
     "comparison": "⚖️", "recommendation": "🏆", "news_query": "📰",
@@ -175,6 +183,15 @@ def render_meta(stats: dict) -> None:
             f'<span class="badge badge-muted">{INTENT_ICON.get(intent, "💬")} '
             f'{intent.replace("_", " ")}</span>'
         )
+    # Which search engine actually answered. With a fallback in play, two
+    # identical-looking answers can come from different engines, and without
+    # this "why did this answer change?" has no visible explanation.
+    provider = stats.get("search_provider")
+    if provider:
+        icon, label = SEARCH_PROVIDER_STYLE.get(
+            provider, ("🔎", provider.replace("_", " ")))
+        chips.append(f'<span class="badge badge-muted">{icon} {label}</span>')
+
     if stats.get("pages_read"):
         n = stats["pages_read"]
         chips.append(f'<span class="badge badge-muted">📄 {n} source{"s" if n != 1 else ""}</span>')

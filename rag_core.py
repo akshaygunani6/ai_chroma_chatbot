@@ -37,16 +37,17 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from factory import (
-    chroma, reranker, llm_client,
+    chroma, reranker, llm_client, get_text_splitter,
     USE_CROSS_ENCODER, LLM_MODEL_NAME
 )
 
 from utils import (
     embed_query_text, embed_texts, cosine_sim, _lexical_score,
-    detect_intent_full, google_search_sync, detect_country,
+    detect_intent_full, google_search_sync, web_search, detect_country,
     region_for, region_description,
     fetch_pages_parallel, distance_to_similarity,
     extract_urls, asks_about_whole_site, discover_site_urls, subject_of_task,
+    looks_like_code, strip_code, code_technologies,
     clarifying_question,
     name_specificity, variant_names,
 )
@@ -182,8 +183,9 @@ def _chunk_pages(pages: List[Tuple[str, str]]) -> List[Document]:
 
     Stripped again in `_build_context_block` before the model reads it.
     """
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=config.WEB_CHUNK_SIZE, chunk_overlap=config.WEB_CHUNK_OVERLAP)
+    # Token-aware: a character budget silently truncates at the embedding
+    # model's sequence limit, and 15% of the stored corpus was over it.
+    splitter = get_text_splitter()
     chunks: List[Document] = []
     for url, text in pages:
         doc = Document(page_content=text,
@@ -522,6 +524,11 @@ _BRACKET_OPEN = "[【"
 _BRACKET_CLOSE = {"[": "]", "【": "】"}
 _MAX_BRACKET_SPAN = 200
 _URL_RE = re.compile(r"https?://[^\s\]\)】]+|www\.[^\s\]\)】]+")
+# Scheme-ful OR bare. Imported from scoring rather than written a third time —
+# that pattern is already hardened against filenames and against a TLD matching
+# inside an ordinary word ("total.income" -> total.in), which a naive bare-domain
+# regex gets wrong (invariant 72).
+from scoring import _URL_IN_TEXT_RE as _BARE_URL_RE
 
 
 def _url_key(url: str) -> str:
@@ -718,6 +725,8 @@ def _sanitize_citations(gen: Generator[str, None, None],
 
         def _keep(m: "re.Match") -> str:
             url = m.group(0).rstrip(".,;:)")
+            if not url:
+                return m.group(0)
             key = _url_key(url)
             if any(key == a or key.startswith(a) or a.startswith(key) for a in allowed):
                 return m.group(0)
@@ -725,7 +734,15 @@ def _sanitize_citations(gen: Generator[str, None, None],
             # Leave the sentence readable rather than a dangling fragment.
             return m.group(0)[len(url):]
 
-        return _URL_RE.sub(_keep, text)
+        # BARE domains too, not just scheme-ful ones. `_URL_RE` requires
+        # `https://` or `www.`, so an invented address written the way people
+        # actually write them walked straight through: a campaign plan told the
+        # reader to build a landing page on `megawecare.in/natb` — a domain that
+        # does not exist, for a company whose site is `.com`. The reader would
+        # have typed it into a browser and found nothing. `_BARE_URL_RE` is
+        # scoring's hardened pattern, which already refuses filenames and TLDs
+        # matched inside ordinary words (invariant 72).
+        return _BARE_URL_RE.sub(_keep, text)
 
     buf = ""          # text held back inside an open bracket, including the bracket
     closing = None    # the closing char we are waiting for
@@ -865,7 +882,8 @@ def _dedupe_urls(urls: List[str]) -> List[str]:
 
 
 def _context_is_relevant(query: str, docs: List[Document],
-                         q_emb: Optional[np.ndarray] = None) -> bool:
+                         q_emb: Optional[np.ndarray] = None,
+                         intent_type: Optional[str] = None) -> bool:
     """
     Did retrieval actually find anything on topic?
 
@@ -893,9 +911,18 @@ def _context_is_relevant(query: str, docs: List[Document],
         texts = [(d.page_content or "")[:1000] for d in docs]
         scores = reranker.predict([(query, t) for t in texts])
         best = float(np.max(scores))
-        relevant = best >= config.CE_RELEVANCE_MIN
+        # Advisory questions get a lower bar. The cross-encoder judges "does
+        # this passage ANSWER this question"; reference documentation does not,
+        # it supplies the facts an answer is BUILT from, and scores low for
+        # exactly that reason. Measured: the official Next.js config docs —
+        # the first search result, fetched cleanly — scored -1.87 and were
+        # discarded at threshold 0.0, sending the answer to model memory.
+        floor = (config.CE_RELEVANCE_MIN_ADVISORY
+                 if intent_type in prompts.ADVISORY_INTENTS
+                 else config.CE_RELEVANCE_MIN)
+        relevant = best >= floor
         logging.info(f"Context relevance (cross-encoder best) = {best:.2f} "
-                     f"[threshold {config.CE_RELEVANCE_MIN}] -> "
+                     f"[threshold {floor}] -> "
                      f"{'on topic' if relevant else 'OFF TOPIC'}")
         return relevant
     except Exception as e:
@@ -973,7 +1000,8 @@ def _synthesize(query: str, context: List[Document], intent_type: str = "open_qu
     # engagement tactics, but they are precisely the evidence the answer must
     # describe. Discarding them produced generic advice about a site the
     # assistant had just successfully read.
-    if require_relevance and not _context_is_relevant(query, context, q_emb):
+    if require_relevance and not _context_is_relevant(query, context, q_emb,
+                                                     intent_type=intent_type):
         _fall_back_to_general_knowledge()
         yield from _answer_from_general_knowledge(query, intent_type)
         return
@@ -1502,13 +1530,13 @@ def web_answer(query: str, intent: dict, q_emb: np.ndarray,
         logging.info(f"[WEB] Search filters: gl={country or '-'} dateRestrict={date_restrict or '-'}")
 
     try:
-        raw_results = google_search_sync(search_q, max_results=config.WEB_SEARCH_RESULTS,
+        raw_results = web_search(search_q, max_results=config.WEB_SEARCH_RESULTS,
                                          country=country, date_restrict=date_restrict)
         # A freshness filter can over-restrict; fall back to an unfiltered search
         # rather than reporting that nothing exists.
         if not raw_results and date_restrict:
             logging.info("[WEB] Date-restricted search returned nothing; retrying without it.")
-            raw_results = google_search_sync(search_q, max_results=config.WEB_SEARCH_RESULTS,
+            raw_results = web_search(search_q, max_results=config.WEB_SEARCH_RESULTS,
                                              country=country)
     except Exception as e:
         logging.error(f"Google search failed: {e}")
@@ -1518,6 +1546,14 @@ def web_answer(query: str, intent: dict, q_emb: np.ndarray,
     if not raw_results:
         yield f"I searched the web for '{search_q}' but did not find any usable results."
         return
+
+    # Which search engine actually answered. Recorded so the UI and `ask.py`
+    # can show it: with a fallback in play, two identical-looking answers can
+    # come from different engines, and "why did this answer change?" is
+    # unanswerable without it.
+    if stats is not None:
+        stats["search_provider"] = raw_results[0].get("provider") or "unknown"
+        stats["search_query"] = search_q
 
     # --- Snippet-first shortcut for narrow factual questions -------------
     # Reading five pages costs 12-30s. For "who is the CEO of X" the answer is
@@ -1914,8 +1950,28 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
         yield cached
         return
 
+    # --- Pasted code is CONTEXT, not the query ---------------------------
+    # A message that pastes a config file is a question about the technology in
+    # it. Embedding sixty lines of JavaScript puts the query vector somewhere
+    # unrelated to what was asked, and sending it to a search engine is worse.
+    # `query` stays intact — the model must still see the code — but retrieval,
+    # intent detection and search work from the PROSE plus the dependency names.
+    #
+    # Observed: a pasted `next.config.js` produced advice to "use the `domains`
+    # list instead of `remotePatterns`" (backwards — `domains` is the deprecated
+    # one) and to "enable HTTP/2 Server Push" (removed from Chrome in 2022).
+    # Neither was grounded in anything, because nothing had searched for
+    # Next.js at all.
+    has_code = looks_like_code(query)
+    retrieval_text = strip_code(query) if has_code else query
+    technologies = code_technologies(query) if has_code else []
+    if has_code:
+        logging.info(f"[CODE] Question carries code; technologies={technologies}, "
+                     f"retrieving on: {retrieval_text[:70]!r}")
+        s["technologies"] = technologies
+
     try:
-        q_emb = embed_query_text(query)
+        q_emb = embed_query_text(retrieval_text)
     except Exception as e:
         logging.error(f"Failed to embed query: {e}")
         yield "There was an error processing your question."
@@ -1975,11 +2031,30 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
 
     # --- Intent ----------------------------------------------------------
     try:
-        intent = detect_intent_full(query, convo_history=convo_history)
+        intent = detect_intent_full(retrieval_text, convo_history=convo_history)
     except Exception as e:
         logging.warning(f"Intent detection failed: {e}")
         intent = {"entity": None, "attribute": None, "intent_type": "open_question",
-                  "topic": None, "requires_realtime": False, "search_query": query}
+                  "topic": None, "requires_realtime": False,
+                  "search_query": retrieval_text}
+
+    # Search for the TECHNOLOGY, not the pasted source. "improve website speed"
+    # returns marketing listicles; "next next-intl improve website speed"
+    # returns the framework's own performance documentation, which is what
+    # stops the answer recommending a deprecated API from memory.
+    if technologies:
+        # ONLY the primary technology — the first entry, which comes from the
+        # config filename and so names the framework itself. Adding every
+        # dependency skews the search towards whichever one happens to be
+        # listed: prepending `next-intl` to a question about performance
+        # returned a localization tutorial as the top result. A framework's
+        # plugins are rarely what a question is about; the framework is.
+        primary = technologies[0]
+        sq = (intent.get("search_query") or retrieval_text).strip()
+        if primary.lower() not in sq.lower():
+            intent["search_query"] = f"{primary} {sq}".strip()
+            logging.info(f"[CODE] Search query -> {intent['search_query']!r}")
+
     entity, attribute = intent.get("entity"), intent.get("attribute")
     intent_type = intent.get("intent_type")
     s.update({"intent": intent_type, "entity": entity, "attribute": attribute})
@@ -2113,7 +2188,8 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
     # We Care", local retrieval scored 0.648, the gate correctly rejected it, and
     # the assistant invented the product rather than searching for it — while the
     # manufacturer's own product page was the first hit for "Zyntrix 400 Vitalis Health".
-    if not context or not _context_is_relevant(query, context, q_emb):
+    if not context or not _context_is_relevant(query, context, q_emb,
+                                               intent_type=intent_type):
         logging.info("Local context is off topic; searching the web instead.")
         try:
             for piece in _run_web("nothing on topic in the knowledge base"):

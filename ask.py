@@ -86,6 +86,11 @@ def main() -> int:
     route = stats.get("route")
     print(f"  route           : {route}")
     print(f"  intent          : {stats.get('intent')}   entity={stats.get('entity')!r}")
+    if stats.get("search_provider"):
+        print(f"  search          : {stats['search_provider']}"
+              f"   query={stats.get('search_query')!r}")
+    if stats.get("technologies"):
+        print(f"  technologies    : {stats['technologies']}")
     if stats.get("resolved_query"):
         print(f"  follow-up as    : {stats['resolved_query']!r}")
     print(f"  local top sim   : {stats.get('top_sim')}  "

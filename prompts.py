@@ -329,6 +329,16 @@ def region_rule(region: str) -> str:
         "- If the sources only cover a different market, say so in one clause "
         "and give the closest applicable answer — do not silently present "
         "another country's prices, rules or products as local.\n"
+        # Localising an ADDRESS is fabrication, not localisation. Observed: with
+        # the reader in India, a campaign plan instructed them to build a
+        # landing page on `megawecare.in` — a domain that does not exist, for a
+        # company whose site is `.com`. It reads as a researched detail and
+        # would have been typed straight into a browser.
+        "- Localise CONTENT, never ADDRESSES. Never invent a country-specific "
+        "domain, URL, handle or phone number by analogy — no swapping .com for "
+        ".in or .co.ke, no adding /in/ paths. Use ONLY addresses that appear "
+        "verbatim in the context; if the right local address is not there, say "
+        "which page you need rather than guessing one.\n"
         "- A country named in the question overrides this entirely."
     )
 
@@ -393,6 +403,19 @@ def general_knowledge_prompt(query: str, today: str,
         "Explain what is actually known about the behaviour in people generally.",
         "6. Say plainly when something is genuinely unknown or contested. Do not "
         "manufacture certainty.",
+        # Unsourced advice about a library or framework is the most dangerous
+        # kind: APIs deprecate, and a confident wrong option costs an afternoon.
+        # Observed on a Next.js question answered from memory — it recommended
+        # the `domains` image list *instead of* `remotePatterns` (backwards;
+        # `domains` is the deprecated one), suggested HTTP/2 Server Push
+        # (removed from Chrome in 2022), and invented `compress: { brotli: true }`,
+        # which is not a real option. All three read as authoritative.
+        "7. For advice about a library, framework or API you are answering from "
+        "memory: name the version your advice applies to, prefer options you are "
+        "confident are current, and mark anything you are unsure is still "
+        "supported with '(verify against the current docs)'. Never present a "
+        "configuration key as real unless you are certain it exists — an invented "
+        "option is worse than omitting the suggestion.",
         "",
         shape_for(intent_type),
     ] + ([""] + [region_rule(region)] if region_rule(region) else []))

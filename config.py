@@ -214,6 +214,15 @@ SUBSTANCE_WEIGHT = float(os.getenv("SUBSTANCE_WEIGHT", 0.12))
 # `indexer.py --no-kg` sets this for a single run.
 INDEX_BUILD_KG = os.getenv("INDEX_BUILD_KG", "1").lower() not in ("0", "false", "no")
 
+# How old an indexed page may be before `indexer.py --refresh` re-checks it.
+# A knowledge base is a cache of someone else's website, and nothing noticed
+# when the original changed: a product page whose dosage, pack size or claims
+# were updated kept answering from the old text indefinitely — confidently
+# sourced and wrong, the hardest kind of error to spot. Refreshing is cheap
+# because an UNCHANGED page costs one fetch and a metadata touch; only a
+# changed page pays to re-embed.
+INDEX_MAX_AGE_DAYS = int(os.getenv("INDEX_MAX_AGE_DAYS", 14))
+
 # RRF fusion weights. Dense is weighted higher because it is the channel that
 # generalises: it answers paraphrased questions the lexical channel cannot see
 # at all. Lexical is the corrective, not the primary. Both channels agreeing on
@@ -228,6 +237,25 @@ LEXICAL_WEIGHT = float(os.getenv("LEXICAL_WEIGHT", 0.6))
 # made it worth retrieving.
 WEB_CHUNK_SIZE = int(os.getenv("WEB_CHUNK_SIZE", 1500))
 WEB_CHUNK_OVERLAP = int(os.getenv("WEB_CHUNK_OVERLAP", 200))
+
+# --- Chunking is measured in TOKENS, not characters ---
+# The embedding model truncates silently at its sequence limit. Measured on the
+# live store with 2000-character chunks and bge-base (512 tokens): 278 of 1810
+# chunks (15%) were over, the longest at 998 tokens — so half of that chunk's
+# text never reached the vector, and nothing anywhere reported it. Characters
+# cannot express this budget: tokens-per-character varies with prose, code,
+# tables and CJK.
+#
+# EMBED_MAX_TOKENS must match the model in EMBEDDING_CONFIG:
+#   BAAI/bge-base-en-v1.5   512
+#   intfloat/e5-base-v2     512
+#   nomic-ai/nomic-embed-text-v1.5  8192
+#   BAAI/bge-m3             8192
+EMBED_MAX_TOKENS = int(os.getenv("EMBED_MAX_TOKENS", 512))
+# 85% of the limit, leaving room for the contextual header prepended at index
+# time (invariant 44) without pushing the chunk over.
+CHUNK_TOKENS = int(os.getenv("CHUNK_TOKENS", 0)) or int(EMBED_MAX_TOKENS * 0.85)
+CHUNK_OVERLAP_TOKENS = int(os.getenv("CHUNK_OVERLAP_TOKENS", 64))
 
 # The binding constraint is the provider's tokens-per-minute limit, NOT the
 # model's context window. Groq's free tier allows 8000 TPM for gpt-oss-120b, and
@@ -282,6 +310,27 @@ MMR_DIVERSITY = float(os.getenv("MMR_DIVERSITY", 0.25))
 # Raise it toward -5 to demand stronger topical match (more general-knowledge
 # answers); lower it toward -11 to almost always answer from sources.
 CE_RELEVANCE_MIN = float(os.getenv("CE_RELEVANCE_MIN", 0.0))
+
+# A LOWER bar for advisory questions ("what should we add", "how do we improve").
+#
+# The cross-encoder is trained to judge "does this passage ANSWER this
+# question". Reference documentation does not: it supplies the facts an answer
+# is built from, and scores low for exactly that reason. Measured on a Next.js
+# question whose search had just returned the perfect source —
+# `nextjs.org/docs/.../next-config-js`, ranked first, fetched cleanly:
+#
+#   the official Next.js config docs      -1.87   REJECTED at threshold 0.0
+#   unrelated local corpus chunks         -5.90   correctly rejected
+#
+# So the gate discarded the vendor's own documentation and the answer fell
+# through to model memory — which is where the deprecated-API advice comes from.
+# -1.87 also sits ABOVE the worst measured off-topic score (-2.32, invariant
+# 25), so it was never off-topic; the threshold was simply wrong for this class.
+# -3.5 admits reference material while still rejecting the -5.9 case.
+#
+# This is invariant 36 generalised: content ABOUT the thing being asked about is
+# the evidence, even when it does not read like a direct answer.
+CE_RELEVANCE_MIN_ADVISORY = float(os.getenv("CE_RELEVANCE_MIN_ADVISORY", -3.5))
 
 # --- Live web pipeline ---
 # Domains that rarely carry the structured facts these questions need, and that
@@ -388,6 +437,20 @@ SEARCH_COUNTRY = os.getenv("SEARCH_COUNTRY", "").strip().lower() or USER_COUNTRY
 # `dateRestrict`: d7 / m3 / y1). Google otherwise favours evergreen articles,
 # which cannot contain last month's figures.
 SEARCH_DATE_RESTRICT = os.getenv("SEARCH_DATE_RESTRICT", "m6")
+
+# Which web-search provider to use.
+#   "auto"        Google first, DuckDuckGo when Google returns nothing. Default.
+#   "google"      Google only.
+#   "duckduckgo"  DuckDuckGo only — needs NO API key and has no daily quota.
+#
+# Google CSE allows 100 queries/day free, which is a SECOND ceiling alongside
+# the 200,000 LLM tokens/day, and it is hit sooner because every web-routed
+# question spends one. Its failure mode is silent: past the cap it returns
+# nothing, and every downstream stage reports "nothing relevant found" as
+# though the web had no answer. The fallback removes that cliff for free.
+# Measured: DuckDuckGo returned nextjs.org's official docs first for a Next.js
+# question, in 1.2s, where Google had returned blog posts.
+SEARCH_PROVIDER = os.getenv("SEARCH_PROVIDER", "auto").strip().lower()
 # How many of the top-ranked search results to actually open and read.
 # Answering from Google snippets alone (~160 chars each) was the single
 # biggest source of vague/incorrect web answers.

@@ -23,7 +23,12 @@ def _load():
     import typing as _t
     from urllib.parse import urlparse as _urlparse
     tree = ast.parse(open("rag_core.py", encoding="utf-8").read())
+    # `_BARE_URL_RE` reaches rag_core as `from scoring import ...`, which is an
+    # ImportFrom node this extractor does not execute. Supplied directly —
+    # scoring is dependency-light, so importing it costs nothing.
+    from scoring import _URL_IN_TEXT_RE as _bare
     ns = {"logging": logging, "re": _re, "urlparse": _urlparse,
+          "_BARE_URL_RE": _bare,
           "Generator": _t.Generator, "Optional": _t.Optional, "List": _t.List}
     for node in tree.body:
         name = getattr(node, "name", None)
@@ -248,3 +253,46 @@ def test_bare_url_stripping_is_off_without_allowed_urls():
 def test_prose_stays_readable_after_a_url_is_removed():
     out = run(["Book a call at https://fake.example/x and confirm."], allowed=ALLOWED)
     assert "Book a call at" in out and "and confirm." in out
+
+
+# ---------------------------------------------------------------
+# A BARE invented domain is the most dangerous citation of all
+# ---------------------------------------------------------------
+# `_URL_RE` requires "https://" or "www.", so an address written the way people
+# actually write them walked straight through the stripper. Observed: a campaign
+# plan told the reader to build a landing page on `megawecare.in/natb` — a
+# domain that does not exist, for a company whose site is `.com`. It reads as a
+# researched detail and would have been typed straight into a browser.
+
+REAL = ["https://kh.example.com/en", "https://unilever.com"]
+
+
+def test_a_bare_invented_domain_is_stripped():
+    out = run(["URL: example.in/natb (hosted on the Indian domain)"], allowed=REAL)
+    assert "example.in" not in out
+
+
+def test_a_tld_swap_of_a_real_source_is_still_stripped():
+    """The dangerous shape: a plausible sibling of a domain we DID retrieve."""
+    out = run(["Build the page on example.in and example.co.ke"], allowed=REAL)
+    assert "example.in" not in out and "example.co.ke" not in out
+
+
+def test_a_bare_retrieved_domain_survives():
+    out = run(["See kh.example.com/en for details"], allowed=REAL)
+    assert "kh.example.com" in out
+
+
+def test_ordinary_prose_is_not_mangled_by_bare_url_stripping():
+    """
+    The bare-domain pattern must not fire inside normal words — "total.income"
+    once yielded total.in (invariant 72). Stripping that would corrupt prose.
+    """
+    text = "Total.income rose and x.commerce grew this quarter."
+    out = run([text], allowed=REAL)
+    assert "Total.income rose" in out and "x.commerce grew" in out
+
+
+def test_a_filename_is_not_treated_as_a_domain():
+    out = run(["Edit next.config.js and app.py to fix it"], allowed=REAL)
+    assert "next.config.js" in out and "app.py" in out

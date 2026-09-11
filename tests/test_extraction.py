@@ -19,7 +19,12 @@ _WANTED = {"clean_html", "looks_like_boilerplate", "_table_to_text",
            # clean_html's guards against the two failures that blanked whole
            # pages: undecodable response bodies, and chrome removal deleting
            # the document. Extracting clean_html without them raises NameError.
-           "looks_like_html", "_NEVER_CHROME", "_NEGATED_CHROME_RE"}
+           "looks_like_html", "_NEVER_CHROME", "_NEGATED_CHROME_RE",
+           # Headings are emitted as markdown and the <title> is prepended.
+           # Missing this produced a NameError that the per-element
+           # `except Exception: continue` swallowed silently — every block was
+           # skipped and clean_html returned "" for all fixtures.
+           "_HEADING_LEVELS"}
 
 
 def _load():
@@ -250,3 +255,61 @@ def test_weak_domains_are_penalised_not_blocked():
     assert "linkedin.com" in config.WEAK_DOMAINS
     assert "linkedin.com" not in config.LOW_VALUE_DOMAINS
     assert "facebook.com" not in config.LOW_VALUE_DOMAINS
+
+
+# ---------------------------------------------------------------
+# Structure: the title and the headings
+# ---------------------------------------------------------------
+# Both were discarded. The <title> is the single best identifier a page has —
+# "NAT B: High Strength B Complex for Vitality & Wellness" names the product,
+# its category and its purpose in eight words — and without it the contextual
+# header had to GUESS the name from the URL slug, while the lexical channel had
+# no product name to match at all (invariant 44).
+
+TITLED = """<html><head><title>NAT B: High Strength B Complex | MegaWeCare</title></head>
+<body><main>
+  <h1>NAT B</h1>
+  <h2>Dosage</h2>
+  <p>Take one capsule daily with food, or as directed by your physician here.</p>
+  <h3>Precautions</h3>
+  <p>Consult a doctor before use if you are pregnant or taking other medicines.</p>
+</main></body></html>"""
+
+
+def test_the_page_title_is_kept():
+    out = clean_html(TITLED)
+    assert "NAT B" in out
+
+
+def test_the_site_suffix_is_stripped_from_the_title():
+    """CMSes append "| Brand" to every page; it adds nothing and repeats."""
+    out = clean_html(TITLED)
+    assert "MegaWeCare" not in out
+
+
+def test_headings_become_markdown_with_their_level():
+    out = clean_html(TITLED)
+    assert "## Dosage" in out
+    assert "### Precautions" in out
+
+
+def test_a_short_heading_is_not_dropped_as_too_short():
+    """
+    Headings are a few words, so the "too short unless it carries a number"
+    rule discarded most of them — and with them every signal of which section
+    a chunk belongs to.
+    """
+    assert "Dosage" in clean_html(TITLED)
+
+
+def test_the_title_is_not_duplicated_when_it_repeats_the_h1():
+    html = ("<html><head><title>Nova C</title></head><body><main><h1>Nova C</h1>"
+            "<p>Vitamin C with bioflavonoids for daily immune support use.</p>"
+            "</main></body></html>")
+    assert clean_html(html).count("Nova C") <= 2
+
+
+def test_a_page_with_no_title_still_extracts():
+    html = ("<html><body><main><p>Body text long enough to survive the "
+            "filters applied during extraction.</p></main></body></html>")
+    assert "Body text long enough" in clean_html(html)

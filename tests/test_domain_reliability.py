@@ -136,6 +136,12 @@ def test_trusted_domains_can_be_replaced_and_extended(monkeypatch):
     import importlib
     import config as config_mod
 
+    # `.env` is stubbed out for the same reason as in test_region: a deployment
+    # that has correctly set OWN_DOMAINS is not a failing product, and a test
+    # that reads the ambient environment starts failing the moment the setting
+    # is adopted. Assert the CODE, not the operator's config.
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+    monkeypatch.delenv("OWN_DOMAINS", raising=False)
     monkeypatch.setenv("TRUSTED_DOMAINS", "sec.gov, https://www.example-regulator.org/")
     monkeypatch.setenv("EXTRA_TRUSTED_DOMAINS", "sector-body.org")
     reloaded = importlib.reload(config_mod)
@@ -159,7 +165,10 @@ def test_own_domains_are_empty_by_default_and_count_as_trusted(monkeypatch):
     import importlib
     import config as config_mod
 
-    assert config_mod.OWN_DOMAINS == set()
+    # Asserted with the variable explicitly unset — see the note above.
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+    monkeypatch.delenv("OWN_DOMAINS", raising=False)
+    assert importlib.reload(config_mod).OWN_DOMAINS == set()
 
     monkeypatch.setenv("OWN_DOMAINS", "example.com,shop.example.com")
     reloaded = importlib.reload(config_mod)

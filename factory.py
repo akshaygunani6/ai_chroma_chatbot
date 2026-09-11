@@ -56,6 +56,49 @@ def get_embedding_model():
     else:
         raise ValueError(f"Unknown embedding provider: {provider}")
 
+def get_text_splitter(chunk_tokens: int = None, overlap_tokens: int = None):
+    """
+    A splitter that counts TOKENS with the embedding model's own tokenizer.
+
+    Splitting by characters silently truncates. Measured on the live store with
+    `chunk_size=2000` characters and BAAI/bge-base-en-v1.5 (512-token limit):
+
+        1810 chunks, median 411 tokens, MAX 998
+        278 chunks (15%) over the limit — everything past token 512 discarded
+
+    Nothing reports that. The chunk is stored whole, so it looks complete in
+    Chroma and reads complete in the context block, but the VECTOR only ever saw
+    the first half — so retrieval cannot find it by anything in the second half.
+    A character budget cannot fix this in general, because tokens-per-character
+    varies with the text: prose, code, tables and CJK all differ.
+
+    Falls back to character splitting if the tokenizer is unavailable, since an
+    approximate chunk is better than no indexing at all (invariant 7).
+    """
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+    limit = getattr(config, "EMBED_MAX_TOKENS", 512)
+    chunk_tokens = chunk_tokens or getattr(config, "CHUNK_TOKENS", 0) or int(limit * 0.85)
+    overlap_tokens = (overlap_tokens if overlap_tokens is not None
+                      else getattr(config, "CHUNK_OVERLAP_TOKENS", 64))
+
+    try:
+        st = getattr(embeddings, "client", None)
+        tokenizer = getattr(st, "tokenizer", None)
+        if tokenizer is None:
+            raise AttributeError("no tokenizer on the embedding model")
+        splitter = RecursiveCharacterTextSplitter.from_huggingface_tokenizer(
+            tokenizer, chunk_size=chunk_tokens, chunk_overlap=overlap_tokens)
+        logging.info(f"Text splitter: {chunk_tokens} tokens "
+                     f"(model limit {limit}), overlap {overlap_tokens}")
+        return splitter
+    except Exception as e:
+        logging.warning(f"Token-aware splitting unavailable ({e}); "
+                        f"falling back to characters.")
+        return RecursiveCharacterTextSplitter(
+            chunk_size=chunk_tokens * 3, chunk_overlap=overlap_tokens * 3)
+
+
 def get_vector_store(embeddings):
     """
     Builds the vector store from config.
@@ -69,6 +112,19 @@ def get_vector_store(embeddings):
         persist_directory=config.VECTOR_DB_CONFIG["path"],
         embedding_function=embeddings,
     )
+
+    # A setting nobody knows about is a setting nobody sets. OWN_DOMAINS stayed
+    # empty for weeks, and the cost was invisible until an answer arrived:
+    # asked to plan a campaign for the operator's OWN product, the pipeline
+    # cited unilever.com and a Cambodian regional homepage, then described the
+    # product using a competitor's plant-based positioning. Nothing is wrong
+    # with the ranking code — it was simply never told whose site is
+    # authoritative. Warn loudly rather than wait for a bad answer.
+    if not getattr(config, "OWN_DOMAINS", None):
+        logging.warning(
+            "OWN_DOMAINS is not set. Searches for your own products will rank "
+            "competitors and marketplaces above your own pages. Set it in .env, "
+            "e.g. OWN_DOMAINS=yourcompany.com")
 
     try:
         db.similarity_search_with_score("probe", k=1)

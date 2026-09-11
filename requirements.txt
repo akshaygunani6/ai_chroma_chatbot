@@ -63,3 +63,8 @@ tqdm>=4.66,<5.0                    # used by indexer.py progress bars
 # The previous file also contained a bare line "playwright install", which is
 # not a package specifier and made `pip install -r requirements.txt` fail
 # outright. It is a post-install command — see the header above.
+
+# Free web search with no API key and no daily quota. Google CSE allows 100
+# queries/day free, which is a second ceiling alongside the LLM token cap and
+# is hit sooner. Optional: utils.web_search degrades to Google-only without it.
+ddgs>=9.16

@@ -359,3 +359,17 @@ def test_prompt_leaves_real_room_for_evidence(intent):
         f"{intent}: instructions ({prompt_tokens:.0f} tokens) now outweigh the "
         f"evidence budget ({context_tokens:.0f} tokens)."
     )
+
+
+def test_unsourced_technical_advice_must_own_its_uncertainty():
+    """
+    Unsourced advice about a framework is the most dangerous kind: APIs
+    deprecate and a confident wrong option costs an afternoon. Observed on a
+    Next.js question answered from memory — it recommended the `domains` image
+    list *instead of* `remotePatterns` (backwards), suggested HTTP/2 Server
+    Push (removed from Chrome in 2022), and invented `compress: { brotli: true }`.
+    """
+    p = prompts.general_knowledge_prompt("how do I speed this up", TODAY, "advice_request")
+    assert "verify against the current docs" in p
+    assert "name the version" in p.lower()
+    assert "invented" in p.lower()

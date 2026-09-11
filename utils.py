@@ -42,9 +42,14 @@ from scoring import (
     detect_country,
     region_for,
     region_description,
-    looks_like_task_request, looks_like_advice_request, clarifying_question,
+    looks_like_task_request, looks_like_advice_request, has_advice_target,
+    clarifying_question,
     fix_query_year,
     extract_urls,
+    looks_like_code,
+    strip_code,
+    code_technologies,
+    code_spans,
     asks_about_whole_site,
     subject_of_task,
     name_specificity,
@@ -178,6 +183,121 @@ def google_search_sync(query: str, max_results: int = 10,
         if link and (snippet or title):
             out.append({"url": link, "snippet": snippet or "", "title": title, "display_link": display_link})
     return out
+
+
+def duckduckgo_search_sync(query: str, max_results: int = 10,
+                           country: Optional[str] = None,
+                           date_restrict: Optional[str] = None) -> List[dict]:
+    """
+    Free web search with no API key and no daily quota.
+
+    Google CSE allows 100 queries/day on the free tier, which is a second
+    ceiling on this product alongside the 200,000 LLM tokens/day (invariant 32)
+    — and it is reached sooner, because every web-routed question spends one.
+    DuckDuckGo has neither limit.
+
+    Measured against the same queries Google was given:
+        "next.js 14 performance optimization"  -> nextjs.org OFFICIAL DOCS first, 1.2s
+        "hiring slowdown 2026 job market"      -> BambooHR State of Hiring, 2.8s
+    The first of those is notable: grounding a framework question in the
+    vendor's own documentation is exactly what was missing when the assistant
+    recommended a deprecated Next.js API from memory.
+
+    Returns the SAME shape as `google_search_sync` so the two are
+    interchangeable. Degrades to [] if `ddgs` is not installed — it is an
+    optional dependency and must never be load-bearing (invariant 7).
+    """
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        logging.debug("[SEARCH] ddgs not installed; DuckDuckGo unavailable.")
+        return []
+
+    kwargs = {"max_results": min(max_results, 20)}
+    if country:
+        # DDG regions are "<country>-<language>"; en is the right default for
+        # this product, which answers in English everywhere.
+        kwargs["region"] = f"{country.lower()}-en"
+    # Google's dateRestrict is d7/m3/y1; DDG accepts only d/w/m/y. Map to the
+    # coarsest unit that does not narrow further than asked.
+    if date_restrict:
+        unit = date_restrict[0].lower()
+        if unit in ("d", "w", "m", "y"):
+            kwargs["timelimit"] = unit
+
+    try:
+        with DDGS() as ddgs:
+            rows = list(ddgs.text(query, **kwargs))
+    except Exception as e:
+        logging.warning(f"[SEARCH] DuckDuckGo failed: {e}")
+        return []
+
+    out = []
+    for r in rows:
+        link = r.get("href") or r.get("url")
+        title = r.get("title") or ""
+        snippet = r.get("body") or r.get("snippet") or ""
+        if link and (snippet or title):
+            out.append({
+                "url": link,
+                "snippet": snippet,
+                "title": title,
+                "display_link": re.sub(r"^https?://(www\.)?", "", link).split("/")[0],
+            })
+    return out
+
+
+def web_search(query: str, max_results: int = 10,
+               country: Optional[str] = None,
+               date_restrict: Optional[str] = None) -> List[dict]:
+    """
+    Search the web through whichever provider is configured and available.
+
+    `SEARCH_PROVIDER`:
+        "auto"        Google first, DuckDuckGo when Google returns nothing
+                      (quota exhausted, key missing, or a bad day). Default.
+        "google"      Google only — fail rather than silently change source.
+        "duckduckgo"  DuckDuckGo only. No API key needed at all.
+
+    The fallback matters because Google's failure mode is silent: past 100
+    queries a day it simply stops returning results, and every downstream stage
+    then reports "nothing relevant found" as though the web had no answer.
+
+    Every returned result carries a `provider` key naming who found it, so the
+    caller can record it and the UI can show it. Without that the fallback is
+    invisible: two identical-looking answers can come from different search
+    engines, and "why did this answer change?" becomes unanswerable.
+    """
+    provider = (getattr(config, "SEARCH_PROVIDER", "auto") or "auto").lower()
+
+    def tag(results: list, name: str) -> list:
+        for r in results:
+            r["provider"] = name
+        if results:
+            logging.info(f"[SEARCH] {len(results)} result(s) from {name}.")
+        return results
+
+    if provider == "duckduckgo":
+        return tag(duckduckgo_search_sync(query, max_results, country, date_restrict),
+                   "duckduckgo")
+
+    results = []
+    if provider in ("auto", "google"):
+        try:
+            results = google_search_sync(query, max_results, country, date_restrict)
+        except Exception as e:
+            logging.warning(f"[SEARCH] Google unavailable: {e}")
+            results = []
+
+    if results:
+        return tag(results, "google")
+    if provider == "google":
+        logging.info("[SEARCH] Google returned nothing and provider is pinned to google.")
+        return []
+
+    logging.info("[SEARCH] Google returned nothing; falling back to DuckDuckGo.")
+    return tag(duckduckgo_search_sync(query, max_results, country, date_restrict),
+               "duckduckgo")
 
 
 async def google_search_async(query: str, max_results: int = 10) -> List[dict]:
@@ -445,6 +565,10 @@ _NEGATED_CHROME_RE = re.compile(
     re.I,
 )
 
+# Heading level per tag, so `clean_html` can emit markdown rather than
+# flattening every heading into anonymous prose.
+_HEADING_LEVELS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5}
+
 _BOILERPLATE_PHRASES = (
     "cookie", "subscribe", "terms of", "privacy polic", "advertisement",
     "careers", "all rights reserved", "sign up", "log in", "login",
@@ -609,6 +733,20 @@ def clean_html(html: str) -> str:
             if any(p in lower for p in _BOILERPLATE_PHRASES):
                 continue
 
+            # HEADINGS are kept as markdown, and kept even when short.
+            #
+            # Two things were being thrown away. A heading is usually a few
+            # words, so the "too short unless it carries a number" rule below
+            # discarded most of them — and with them the only signal of what
+            # section a chunk belongs to. And the level was flattened anyway,
+            # so a splitter could not break on sections and a chunk could not
+            # say where it came from. Emitting "## Dosage" costs three
+            # characters and gives the reader, the model and the splitter the
+            # document's structure back.
+            if el.name in _HEADING_LEVELS:
+                blocks.append(f"{'#' * _HEADING_LEVELS[el.name]} {text}")
+                continue
+
             # Keep a short line only when it carries a number (a data point).
             if len(words) < 5:
                 if len(words) >= 2 and getattr(config, "NUMBER_REGEX", None) \
@@ -627,6 +765,28 @@ def clean_html(html: str) -> str:
             blocks.append(text)
         except Exception:
             continue
+
+    # The page TITLE, first, as an H1.
+    #
+    # It was discarded entirely, and it is the single best identifier a page
+    # has: "NAT B: High Strength B Complex for Vitality & Wellness" names the
+    # product, its category and its purpose in eight words. Without it,
+    # `retrieval.chunk_header` had to GUESS the name from the URL slug, and the
+    # lexical channel had no product name to match — which is why "gofen"
+    # appeared in zero of 757 chunks while its product page was indexed
+    # (invariant 44). Putting it in the TEXT, rather than only in metadata,
+    # means BM25 can match it too.
+    title = ""
+    try:
+        if soup.title:
+            title = soup.title.get_text(" ", strip=True)
+            # Strip the site suffix CMSes append: "Product | Brand" -> "Product".
+            title = re.split(r"\s+[|–—-]\s+", title)[0].strip()
+    except Exception:
+        title = ""
+    if title and not any(b.lstrip("# ").lower().startswith(title.lower()[:24])
+                         for b in blocks[:3]):
+        blocks.insert(0, f"# {title}")
 
     # De-duplicate while preserving order: repeated nav blocks are common.
     seen, out = set(), []
@@ -1282,8 +1442,19 @@ def detect_intent_full(query: str, convo_history: Optional[List[str]] = None) ->
         # create an online digital campaign for NAT B" was classified
         # attribute_lookup, whose shape caps the answer at two sentences — so a
         # campaign brief came back as two lines of generic marketing advice.
+        # `how_to` and `recommendation` are in this list because a production
+        # request phrased as a procedure is still a production request.
+        # Observed: "we have to plan online digital campaign for NAT B ... how
+        # we can proceed it?" classified as how_to, so the deterministic
+        # research-the-SUBJECT path (invariant 38) never ran — it searched
+        # "how to plan an online digital campaign" and returned HBS, Adobe and
+        # GoDaddy marketing blogs, then wrote a plan describing the product
+        # with a competitor's positioning. `looks_like_task_request` requires a
+        # production verb AND a deliverable noun, so "how do I install Python"
+        # is unaffected.
         if looks_like_task_request(query) and intent_type in (
-                "attribute_lookup", "fact_lookup", "open_question", "definition"):
+                "attribute_lookup", "fact_lookup", "open_question", "definition",
+                "how_to", "recommendation"):
             logging.debug(f"{intent_type} overridden to task_request")
             intent_type, attribute = "task_request", None
 
@@ -1298,6 +1469,23 @@ def detect_intent_full(query: str, convo_history: Optional[List[str]] = None) ->
                 "how_to"):
             logging.debug(f"{intent_type} overridden to advice_request")
             intent_type, attribute = "advice_request", None
+
+        # DEMOTION, not just promotion. The override above only ever promotes,
+        # so a wrong `advice_request` from the model stood unchallenged — and
+        # that intent switches the grounding contract, lowers the relevance bar
+        # and selects a shape that opens by describing "what the page does
+        # today". Asked "what should I do to control diabetes", the model
+        # labelled it advice_request, an ibuprofen product page cleared the
+        # lowered bar, and the answer was a plan for adding a
+        # "Diabetes-Friendly Lifestyle" section to that page.
+        #
+        # Advice needs something to be about: a URL, pasted code, a named
+        # product, or a possessive pointing at one. Personal and general
+        # guidance has none of those and is a how_to.
+        if intent_type == "advice_request" and not has_advice_target(query):
+            logging.info("advice_request without a target -> how_to "
+                         "(nothing concrete to advise about)")
+            intent_type = "how_to"
 
         # An "attribute lookup" with no real attribute is not one. Seen live:
         # "which is best mutual funds ... in July 2026" came back as
@@ -1369,10 +1557,12 @@ __all__ = [
     "parse_query_with_spacy_safe", "universal_intent_parse_llm",
     "detect_intent_dynamic", "detect_intent_full", "normalize_intent",
     "clean_attribute", "is_time_sensitive", "detect_country",
-    "looks_like_task_request", "looks_like_advice_request", "clarifying_question", "fix_query_year",
+    "looks_like_task_request", "looks_like_advice_request", "has_advice_target", "clarifying_question", "fix_query_year",
     "region_for", "region_description",
+    "looks_like_code", "strip_code", "code_technologies", "code_spans",
     "extract_urls", "asks_about_whole_site",
     "subject_of_task", "name_specificity", "variant_names",
     "discover_site_urls", "INTENT_TYPES",
+    "duckduckgo_search_sync", "web_search",
     "HEADERS", "_indexed_urls",
 ]

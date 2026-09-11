@@ -219,6 +219,63 @@ _ADVICE_RE = re.compile(
 )
 
 
+# Phrases that point at something the user owns or is looking at. A possessive
+# or demonstrative is how people name an artifact without giving its URL:
+# "our website", "this page", "my config", "the checkout flow".
+_ADVICE_TARGET_RE = re.compile(
+    r"\b(?:our|my|this|that|the)\s+"
+    r"(?:web\s*site|website|site|page|homepage|landing\s*page|app|application|"
+    r"product|store|shop|blog|config(?:uration)?|code|setup|funnel|flow|"
+    r"checkout|dashboard|portal|form|campaign|listing|profile)\b",
+    re.IGNORECASE,
+)
+
+
+def has_advice_target(query: str) -> bool:
+    """
+    Is there something CONCRETE for advice to be about?
+
+    `advice_request` conflates two very different questions, and only one of
+    them has an artifact:
+
+        "what should we add to THIS PAGE so users sign up"   <- an artifact
+        "what should I do to control diabetes"               <- no artifact
+
+    The advisory contract is built for the first: the retrieved page is the
+    SITUATION, the relevance bar is lowered so reference material survives, and
+    the shape opens by describing what the thing does today. Applied to the
+    second it produces nonsense — asked how to control diabetes, the assistant
+    retrieved an ibuprofen product page and returned a plan for adding a
+    "Diabetes-Friendly Lifestyle" section to it. Every individual step was
+    coherent; the whole was absurd.
+
+    A target is a URL, pasted code, a named thing (proper noun or model
+    number), or a possessive/demonstrative pointing at one. Personal and
+    general guidance has none of those, and belongs in `how_to`.
+    """
+    q = (query or "").strip()
+    if not q:
+        return False
+    if extract_urls(q):
+        return True
+    if looks_like_code(q):
+        return True
+    if _ADVICE_TARGET_RE.search(q):
+        return True
+    # A capitalised name or a model number mid-sentence: "the Zyntrix page",
+    # "improve Nova C sales". Reuses the structural name test (invariant 51).
+    for m in re.finditer(r"(?<![.!?]\s)(?<!^)\b[A-Z][a-zA-Z0-9-]{2,}", q):
+        if m.group(0).lower() not in _SENTENCE_OPENERS:
+            return True
+    return bool(re.search(r"\b[A-Za-z]+\s?\d{2,}\b", q))
+
+
+# Words that are capitalised for reasons other than being a name.
+_SENTENCE_OPENERS = {"what", "which", "how", "where", "why", "who", "when",
+                     "can", "could", "should", "would", "please", "the", "this",
+                     "our", "my", "there", "these", "those", "also", "and"}
+
+
 def looks_like_advice_request(query: str) -> bool:
     """
     Is this asking what to CHANGE, rather than what something IS?
@@ -355,9 +412,27 @@ _URL_IN_TEXT_RE = re.compile(
     # Explicit scheme, or a bare domain with any number of subdomain labels.
     # The label group must be repeatable: a single-label pattern matched
     # "example.in" inside "shop.example.in" and silently dropped the subdomain.
+    #
+    # The `(?![a-z0-9-])` after the TLD is load-bearing. Without it the TLD
+    # matched INSIDE an ordinary word: "total.income" yielded total.in,
+    # "x.commerce" yielded x.com, "test.development" yielded test.dev, and
+    # "next.config.js" yielded next.co — which is how a question about a
+    # Next.js config file triggered a crawl of a pharmaceutical website.
     r"\b(?:https?://|www\.)[^\s<>\"'\)\],]+"
-    rf"|\b(?:[a-z0-9][a-z0-9-]{{0,61}}\.)+(?:{_TLDS})(?:\.[a-z]{{2}})?"
+    rf"|\b(?:[a-z0-9][a-z0-9-]{{0,61}}\.)+(?:{_TLDS})(?:\.[a-z]{{2}})?(?![a-z0-9-])"
     r"(?:/[^\s<>\"'\)\],]*)?",
+    re.IGNORECASE,
+)
+
+# Extensions that make a dotted token a FILENAME, not a host. Several are also
+# real TLDs (.dev, .app, .io, .sh), so the boundary rule above cannot catch
+# them: "webpack.dev.js" ends in a legitimate-looking ".dev" followed by a
+# two-letter suffix the pattern happily accepts.
+_FILE_EXT_RE = re.compile(
+    r"\.(?:js|jsx|mjs|cjs|ts|tsx|py|rb|go|rs|java|kt|swift|php|c|h|cpp|cs"
+    r"|json|ya?ml|toml|ini|cfg|conf|config|env|lock|md|rst|txt|csv|tsv"
+    r"|html?|css|scss|sass|less|vue|svelte|sh|bash|zsh|bat|cmd|ps1"
+    r"|sql|xml|svg|log|gitignore|dockerfile)$",
     re.IGNORECASE,
 )
 
@@ -367,19 +442,258 @@ _URL_IN_TEXT_RE = re.compile(
 _NOT_A_TARGET = {"google.com", "gmail.com", "youtube.com"}
 
 
-def extract_urls(text: str, limit: int = 4) -> list:
+# Fenced blocks, plus the shapes code takes when a user pastes it without
+# fences — which is how it usually arrives in a chat box.
+_FENCE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
+_CODE_LINE_RE = re.compile(
+    # A statement keyword opening the line.
+    r"^\s*(?:const|let|var|function|class|def|import|export|from|require|public|"
+    r"private|return|if|for|while|switch|async|await|module\.exports|package|use)\b"
+    # A line closing with brackets, optionally followed by , or ;
+    #   "  } ] }," and "});" both have to count — those are the lines that
+    #   actually carry the hostnames in a config file.
+    r"|[{}()\[\]]\s*[,;)\]}\s]*$"
+    r"|=>\s*[{(]"
+    # A key/value pair, allowing the opening brackets that precede it on the
+    # same line: `{ protocol: 'https', hostname: 'img.example.com' },`
+    r"|^\s*[\[{(,]*\s*['\"]?[\w.-]+['\"]?\s*:\s*[\[{'\"\w]"
+    # JSX / HTML. These were missed entirely by the object-literal pattern
+    # above, because markup uses `=` where an object uses `:` — so
+    # `src="https://cdn.example.com/pixel.js"` read as prose and its URL was
+    # taken as a site to go and crawl.
+    r"|^\s*</?[A-Za-z][\w.-]*(?:\s|/?>|$)"      # <Script  </Layout>  />
+    r"|^\s*[\w-]+\s*=\s*[\"'{]"                 # src="..."  strategy={...}
+    r"|/>\s*$",
+    re.MULTILINE,
+)
+
+# A URL written inside quotes is a string literal, not a destination. In prose
+# people paste bare addresses; in code every URL is quoted. This is the signal
+# that survives when line-shape detection fails, which it will — markup is
+# endlessly varied and a span built from CONSECUTIVE code-looking lines breaks
+# on the first line that happens not to match.
+_QUOTED_URL_RE = re.compile(r"""['"`]\s*(?:https?://|www\.)""", re.IGNORECASE)
+
+
+def code_spans(text: str) -> list:
+    """
+    (start, end) character ranges that are program code rather than prose.
+
+    Fenced blocks are certain. Unfenced code is detected by line shape and
+    reported as one span covering the run of code-like lines, because that is
+    how people actually paste a config file into a chat box.
+    """
+    if not text:
+        return []
+    spans = [(m.start(), m.end()) for m in _FENCE_RE.finditer(text)]
+
+    # Unfenced: group consecutive code-looking lines.
+    covered = lambda i: any(a <= i < b for a, b in spans)  # noqa: E731
+    pos, run_start, last_end = 0, None, None
+    for line in text.splitlines(keepends=True):
+        end = pos + len(line)
+        if not covered(pos) and _CODE_LINE_RE.search(line):
+            if run_start is None:
+                run_start = pos
+            last_end = end
+        else:
+            if run_start is not None and last_end is not None:
+                spans.append((run_start, last_end))
+            run_start, last_end = None, None
+        pos = end
+    if run_start is not None and last_end is not None:
+        spans.append((run_start, last_end))
+    return spans
+
+
+def looks_like_code(text: str, min_lines: int = 3) -> bool:
+    """
+    Is this message substantially program code?
+
+    Used to decide that a hostname inside it is DATA, not a destination.
+    """
+    if not text:
+        return False
+    fenced = _FENCE_RE.search(text)
+    if fenced and len(fenced.group(0)) > 80:
+        return True
+    return len(_CODE_LINE_RE.findall(text)) >= min_lines
+
+
+# Where a dependency name actually appears, across the common languages.
+# Deliberately syntax-based rather than a list of known frameworks: a hardcoded
+# list goes stale the week it is written and knows nothing about the library
+# this particular user depends on.
+_DEP_RE = re.compile(
+    r"""require\(\s*['"]([^'"]+)['"]"""            # require('next-intl/plugin')
+    r"""|\bfrom\s+['"]([^'"]+)['"]"""              # from 'react-query'
+    r"""|\bimport\s+['"]([^'"]+)['"]"""            # import 'swiper/css'
+    # Python: `import requests`. The negative lookahead stops it firing on a
+    # JavaScript `import dynamic from 'next/dynamic'`, where the identifier is
+    # the local variable and the package is in the quotes — that captured
+    # "dynamic" as if it were a library.
+    r"""|^\s*(?:import|from)\s+([A-Za-z_][\w.]*)(?![^\n]*['"])""",
+    re.MULTILINE,
+)
+# `next.config.js`, `vite.config.ts`, `tsconfig.json`, `Dockerfile`, `pom.xml` —
+# the filename usually names the technology more precisely than anything in the
+# body, and users almost always say which file they are pasting.
+_CONFIG_FILE_RE = re.compile(
+    r"\b([\w.-]+\.(?:config|rc)\.(?:[cm]?js|ts|json|ya?ml))\b"
+    r"|\b(tsconfig\.json|package\.json|webpack\.config\.[cm]?js|Dockerfile"
+    r"|docker-compose\.ya?ml|pom\.xml|requirements\.txt|pyproject\.toml"
+    r"|Cargo\.toml|go\.mod|Gemfile|Makefile)\b",
+    re.IGNORECASE,
+)
+
+
+def code_technologies(text: str, limit: int = 4) -> list:
+    """
+    The libraries and config files a pasted snippet is actually about.
+
+    A question that pastes code is a question about the TECHNOLOGY in it, and
+    the answer has to be grounded in that technology's current documentation.
+    Without this the pipeline has nothing to search for and the model answers
+    from memory — which is how a Next.js question drew advice to "use the
+    `domains` list instead of `remotePatterns`" (backwards: `domains` is the
+    deprecated one) and to "enable HTTP/2 Server Push" (removed from Chrome in
+    2022). Both read as confident and both would waste an afternoon.
+
+    Package paths are reduced to their root (`next-intl/plugin` ->
+    `next-intl`), and scoped packages keep their scope (`@tanstack/react-query`).
+    Ordered config-files-first, since the filename names the framework most
+    precisely.
+    """
+    if not text:
+        return []
+    from collections import Counter
+
+    config_names: list = []
+    dep_counts: Counter = Counter()
+    first_seen: dict = {}
+
+    def normalise(name: str) -> str:
+        name = (name or "").strip()
+        if not name or name.startswith((".", "/")):
+            return ""                   # a relative import names no technology
+        if name.startswith("@"):
+            # A real scoped package is "@scope/pkg". "@/styles/main.scss" is a
+            # bundler PATH ALIAS with an empty scope — it names no library, and
+            # taking it as one made "@/styles" the thing we searched for.
+            parts = name.split("/")
+            if len(parts) < 2 or parts[0] == "@" or not parts[1]:
+                return ""
+            return "/".join(parts[:2])
+        return name.split("/")[0].split(".")[0]
+
+    for m in _CONFIG_FILE_RE.finditer(text):
+        name = normalise(next((g for g in m.groups() if g), ""))
+        if name and len(name) > 1 and name.lower() not in {c.lower() for c in config_names}:
+            config_names.append(name)
+
+    for i, m in enumerate(_DEP_RE.finditer(text)):
+        name = normalise(next((g for g in m.groups() if g), ""))
+        if not name or len(name) <= 1:
+            continue
+        dep_counts[name] += 1
+        first_seen.setdefault(name, i)
+
+    # Ranked by how often a root is imported. The framework is the thing a file
+    # imports from most (`next/dynamic`, `next/script`, `next/link`), whereas a
+    # single-use utility appears once — and only the FIRST entry reaches the
+    # search query, so getting this order wrong changes what gets searched.
+    ranked = sorted(dep_counts, key=lambda n: (-dep_counts[n], first_seen[n]))
+
+    out, seen = [], set()
+    for name in config_names + ranked:
+        key = name.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(name)
+    return out[:limit]
+
+
+def strip_code(text: str, max_chars: int = 600) -> str:
+    """
+    The PROSE part of a message, with code removed.
+
+    A pasted config is context, not a query. Embedding sixty lines of
+    JavaScript places the question vector in a region of the corpus that has
+    nothing to do with what was asked, and sending it to a search engine is
+    worse still. Intent detection and retrieval should see "what should i do to
+    improve website speed and performance"; the code reaches the model as
+    context, where it belongs.
+
+    Falls back to a truncated original when removing code would leave nothing —
+    a message that is ONLY code is still a question about that code.
+    """
+    if not text:
+        return ""
+    spans = code_spans(text)
+    if not spans:
+        return text
+    kept, prev = [], 0
+    for start, end in sorted(spans):
+        if start > prev:
+            kept.append(text[prev:start])
+        prev = max(prev, end)
+    kept.append(text[prev:])
+    prose = " ".join(" ".join(kept).split())
+    return prose if len(prose) >= 15 else " ".join(text.split())[:max_chars]
+
+
+def extract_urls(text: str, limit: int = 4, skip_code: bool = True) -> list:
     """
     URLs named in the text, normalised to absolute form.
 
     Bare domains ("vitalishealth.com") count: users write them without a scheme far
     more often than not.
+
+    `skip_code` drops anything that appears only INSIDE program code. Invariant
+    35 says a named URL means "read this" — but that is a user pointing at a
+    site, not a hostname buried in a config file. Observed: a user pasted a
+    `next.config.js` containing `hostname: '**.example.com'` and asked how to
+    speed up their site; the pipeline crawled that company's marketing pages and
+    answered a webpack question from product brochures, citing them as sources.
+    Pass `skip_code=False` only when code regions are already excluded.
     """
     if not text or not isinstance(text, str):
         return []
+    spans = code_spans(text) if skip_code else []
+    in_code = lambda i: any(a <= i < b for a, b in spans)  # noqa: E731
+
+    # Whole-message gate. Span detection alone is not enough: a span built from
+    # CONSECUTIVE code-looking lines breaks on the first line that does not
+    # match, and markup produces those constantly. Observed twice — a hostname
+    # in a `next.config.js` object literal, then `src="https://cdn.example.com/
+    # pixel.js"` in JSX, both of which sent the pipeline off to crawl a CDN.
+    # When the message is code, a URL has to look like PROSE to count.
+    message_is_code = bool(skip_code and text and looks_like_code(text))
+
+    def _line_of(index: int) -> str:
+        start = text.rfind("\n", 0, index) + 1
+        end = text.find("\n", index)
+        return text[start:end if end != -1 else len(text)]
+
     out = []
-    for raw in _URL_IN_TEXT_RE.findall(text):
-        url = raw.rstrip(".,;:!?)")
+    for m in _URL_IN_TEXT_RE.finditer(text):
+        if in_code(m.start()):
+            continue
+        if message_is_code:
+            line = _line_of(m.start())
+            if _CODE_LINE_RE.search(line):
+                continue
+            # `"https://..."` — quoted means string literal means data.
+            before = text[max(0, m.start() - 2):m.start() + 8]
+            if _QUOTED_URL_RE.search(before):
+                continue
+        url = m.group(0).rstrip(".,;:!?)")
         if not url:
+            continue
+        # A dotted token ending in a source-file extension is a filename. Some
+        # of those extensions are also real TLDs (.dev, .app, .io), so the
+        # word-boundary rule cannot catch them on its own.
+        if _FILE_EXT_RE.search(url):
             continue
         host = re.sub(r"^https?://", "", url, flags=re.I).split("/")[0].lower()
         host = host[4:] if host.startswith("www.") else host
@@ -429,6 +743,16 @@ _TASK_NOISE = re.compile(
     r"|\b(?:campaign|strategy|plan|proposal|roadmap|outline|template|script|copy"
     r"|brief|pitch|idea[s]?|blueprint)\b"
     r"|\bfor\s+(?:that|this|the)\s+(?:product|brand|company|service)\b"
+    # Procedural framing wrapped around a production request. "we have to plan
+    # a campaign for X, how we can proceed it?" left "we have ... how can
+    # proceed" in the subject, and the search went looking for those words.
+    r"|\bwe\s+(?:have|need|want)\s+to\b|\bhow\s+(?:we|i|do\s+we|can\s+we)\b"
+    r"|\bhow\s+(?:can|should|do|would)\s+(?:we|i|you)\b"
+    r"|\b(?:proceed|proceed\s+it|go\s+about|get\s+started|start)\b"
+    r"|\bsteps?\b|\bprocess\b"
+    # A trailing category noun adds nothing: the entity is "NAT B", not
+    # "NAT B product", and the extra word dilutes the search.
+    r"|\b(?:product|products|brand|item)\b"
     r"|\b(?:and|to|the|a|an|of|for|on|about|my|our)\b",
     re.IGNORECASE,
 )
@@ -456,22 +780,39 @@ def subject_of_task(query: str, entity: Optional[str] = None) -> str:
     # "we" is deliberately NOT dropped: it is a pronoun, but it is also part of
     # the brand name "Vitalis Health", and mangling a brand into "mega care"
     # costs more than the occasional stray pronoun in a search query.
-    drop = {"me", "us", "you", "it", "them", "they", "is", "are", "be"}
+    # "we" stays: it is a pronoun, but it is also a word inside brand names
+    # ("Mega We Care"), and mangling a brand costs more than a stray pronoun.
+    # The phrase "we have to" is removed by _TASK_NOISE instead, which leaves
+    # the brand's "we" intact.
+    drop = {"me", "us", "you", "it", "them", "they", "is", "are", "be",
+            "i", "have", "has", "had", "how", "can", "do", "does"}
     words, seen = [], set()
     for w in re.split(r"\s+", stripped):
         w = w.strip(" ?.,:;-")
         key = w.lower()
-        if len(w) < 2 or key in drop or key in seen:
+        if not w or key in drop or key in seen:
+            continue
+        # A single character is kept when it is a DESIGNATION — the "B" in
+        # "NAT B", the "C" in "Nat C", the "3" in "Omega 3". Dropping anything
+        # shorter than two characters turned "NAT B" into "NAT", which searches
+        # for a different product. Lowercase stray letters are still debris.
+        if len(w) == 1 and not (w.isdigit() or w.isupper()):
             continue
         seen.add(key)
         words.append(w)
     subject = " ".join(words).strip()
 
     if entity:
+        # The entity can carry a trailing category noun — models return
+        # "NAT B product" for "NAT B". Searching with it dilutes the name,
+        # which is the one token that matters.
+        clean_entity = re.sub(r"\s*\b(?:product|products|brand|item|range)\b\s*$",
+                              "", entity.strip(), flags=re.IGNORECASE).strip()
+        clean_entity = clean_entity or entity.strip()
         # Put the entity first, without repeating words it already contains.
-        entity_words = {w.lower() for w in entity.split()}
+        entity_words = {w.lower() for w in clean_entity.split()}
         rest = " ".join(w for w in words if w.lower() not in entity_words)
-        subject = f"{entity} {rest}".strip()
+        subject = f"{clean_entity} {rest}".strip()
     if len(subject) < 3:
         return entity or query
     return subject

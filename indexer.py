@@ -12,12 +12,13 @@ Run modes: --query, --file, --watch. See __main__ at the bottom.
 import os
 import sys
 import uuid
+import hashlib
 import logging
 import time
 import argparse
 import asyncio
 from urllib.parse import urlparse
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import List, Tuple, Optional
 
 import numpy as np
@@ -33,12 +34,13 @@ except ImportError:  # progress bars are cosmetic; never fail indexing over them
         return iterable if iterable is not None else []
 
 # Import shared services from factory
-from factory import chroma
+from factory import chroma, get_text_splitter
 # Import shared helpers from utils
 from utils import (
     clean_html, embed_texts, embed_query_text, cosine_sim,
     _indexed_urls, google_search_async, HEADERS,
     fetch_page_fast_async, distance_to_similarity, discover_site_urls,
+    fetch_pages_parallel,
 )
 # Import settings from config
 import config
@@ -199,6 +201,163 @@ def deduplicate_by_vector(
         logging.warning(f"Deduplication check-by-vector failed: {e}")
         return True
 
+def content_hash(text: str) -> str:
+    """
+    Fingerprint of a page's readable text, whitespace-insensitive.
+
+    Whitespace is normalised because re-rendering the same page produces
+    different indentation constantly, and treating that as a change would make
+    every refresh a full re-embed — the exact cost refreshing exists to avoid.
+    """
+    normalised = " ".join((text or "").split())
+    return hashlib.sha256(normalised.encode("utf-8")).hexdigest()[:32]
+
+
+def indexed_pages() -> dict:
+    """
+    {url: {"indexed_at": iso, "content_hash": str, "chunks": n}} for the corpus.
+
+    Read straight from Chroma rather than a side file: a side file drifts from
+    the store the first time anything writes without updating it, and then the
+    refresh is deciding what to re-fetch from a stale map.
+    """
+    out: dict = {}
+    try:
+        got = chroma._collection.get(include=["metadatas"])
+    except Exception as e:
+        logging.warning(f"Could not read index metadata: {e}")
+        return out
+
+    for meta in (got.get("metadatas") or []):
+        meta = meta or {}
+        url = meta.get("source")
+        if not url or not str(url).startswith("http"):
+            continue
+        row = out.setdefault(url, {"indexed_at": meta.get("indexed_at"),
+                                   "content_hash": meta.get("content_hash"),
+                                   "chunks": 0})
+        row["chunks"] += 1
+        # Keep the OLDEST timestamp: a page is as stale as its stalest chunk.
+        ts = meta.get("indexed_at")
+        if ts and (not row["indexed_at"] or ts < row["indexed_at"]):
+            row["indexed_at"] = ts
+    return out
+
+
+def stale_pages(max_age_days: int) -> List[str]:
+    """URLs whose oldest chunk is older than `max_age_days`."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+    stale = []
+    for url, row in indexed_pages().items():
+        ts = row.get("indexed_at")
+        if not ts:
+            stale.append(url)          # unknown age: treat as stale
+            continue
+        try:
+            when = datetime.fromisoformat(ts)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+        except Exception:
+            stale.append(url)
+            continue
+        if when < cutoff:
+            stale.append(url)
+    return stale
+
+
+def _delete_page(url: str) -> int:
+    """Remove every chunk belonging to one page. Returns how many went."""
+    try:
+        got = chroma._collection.get(where={"source": url}, include=[])
+        ids = got.get("ids") or []
+        if ids:
+            chroma._collection.delete(ids=ids)
+        return len(ids)
+    except Exception as e:
+        logging.warning(f"Could not delete chunks for {url}: {e}")
+        return 0
+
+
+def _touch_page(url: str) -> None:
+    """Mark a page as freshly checked without re-embedding it."""
+    try:
+        got = chroma._collection.get(where={"source": url},
+                                     include=["metadatas"])
+        ids = got.get("ids") or []
+        metas = got.get("metadatas") or []
+        if not ids:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        for m in metas:
+            if m is not None:
+                m["indexed_at"] = now
+        chroma._collection.update(ids=ids, metadatas=metas)
+    except Exception as e:
+        logging.debug(f"Could not touch {url}: {e}")
+
+
+def refresh_index(max_age_days: int = None, limit: int = 100,
+                  dry_run: bool = False) -> dict:
+    """
+    Re-check pages that have gone stale, re-embedding ONLY what changed.
+
+    A knowledge base is a cache of someone else's website, and nothing here
+    ever noticed when the original changed. A product page whose dosage,
+    pack size or claims were updated kept answering from the old text
+    indefinitely, with no signal that it was out of date — the worst kind of
+    wrong answer, because it is confidently sourced.
+
+    Cheap by construction: an unchanged page costs one fetch and a metadata
+    touch. Only a changed page pays for re-chunking and re-embedding, which is
+    what makes running this on a schedule affordable.
+    """
+    max_age = max_age_days if max_age_days is not None else config.INDEX_MAX_AGE_DAYS
+    known = indexed_pages()
+    targets = stale_pages(max_age)[:limit]
+    report = {"checked": 0, "unchanged": 0, "updated": 0,
+              "unreachable": 0, "stale_total": len(stale_pages(max_age))}
+
+    if not targets:
+        logging.info(f"Nothing older than {max_age} day(s). Index is fresh.")
+        return report
+
+    logging.info(f"{report['stale_total']} page(s) older than {max_age} day(s); "
+                 f"checking {len(targets)}.")
+    if dry_run:
+        for url in targets[:15]:
+            logging.info(f"  would re-check {url}")
+        return report
+
+    fetched = fetch_pages_parallel(targets, min_pages=len(targets))
+    got = {u: t for u, t in fetched}
+
+    changed: List[str] = []
+    for url in targets:
+        report["checked"] += 1
+        text = got.get(url)
+        if not text or len(text.strip()) < config.WEB_MIN_PAGE_CHARS:
+            report["unreachable"] += 1
+            logging.info(f"  unreachable, keeping existing chunks: {url}")
+            continue
+        if content_hash(text) == (known.get(url) or {}).get("content_hash"):
+            report["unchanged"] += 1
+            _touch_page(url)
+            continue
+        changed.append(url)
+
+    if changed:
+        logging.info(f"{len(changed)} page(s) changed; re-indexing them.")
+        for url in changed:
+            _delete_page(url)
+            _indexed_urls.discard(url)
+        report["updated"] = index_urls(changed, topic=None)
+
+    logging.info(
+        f"Refresh: checked={report['checked']} unchanged={report['unchanged']} "
+        f"updated={report['updated']} unreachable={report['unreachable']}")
+    return report
+
+
 async def _index_urls_core_async(urls: List[str], topic: Optional[str] = None) -> int:
     """
     Manages the full async scraping and BATCH embedding/filtering pipeline.
@@ -226,7 +385,12 @@ async def _index_urls_core_async(urls: List[str], topic: Optional[str] = None) -
     logging.info(f"Splitting, embedding, and filtering {len(fetched)} documents...")
     final_docs_to_add: List[Document] = []
     final_embeddings_to_add: List[List[float]] = []
-    splitter = RecursiveCharacterTextSplitter(chunk_size=2000, chunk_overlap=400)
+    # Token-aware, not character-aware: at chunk_size=2000 characters, 278 of
+    # 1810 stored chunks (15%) exceeded bge-base's 512-token limit and were
+    # silently truncated at embedding time — the longest at 998 tokens, so
+    # half its text never reached the vector and could not be retrieved by
+    # anything in it. Nothing reported that; the chunk looked complete.
+    splitter = get_text_splitter()
     q_emb = embed_query_text(topic) if topic else np.array([])
 
     for url, text in tqdm(fetched, desc="Processing"):
@@ -246,6 +410,7 @@ async def _index_urls_core_async(urls: List[str], topic: Optional[str] = None) -
                 logging.warning(f"[KG] Failed to update graph for {url}: {e}")
 
         # Existing RAG chunking pipeline
+        page_hash = content_hash(text)
         doc = Document(page_content=text, metadata={})
         chunks = splitter.split_documents([doc])
         if not chunks:
@@ -287,6 +452,12 @@ async def _index_urls_core_async(urls: List[str], topic: Optional[str] = None) -
                     "domain": domain,
                     "indexed_at": datetime.now(timezone.utc).isoformat(),
                     "topic": topic,
+                    # A hash of the PAGE this chunk came from. Without it a
+                    # refresh cannot tell a changed page from an unchanged one,
+                    # so it must re-embed everything — which is the whole cost
+                    # of refreshing. With it, an unchanged page costs one fetch
+                    # and a metadata touch.
+                    "content_hash": page_hash,
                 }.items() if v is not None and v != ""
             }
             final_docs_to_add.append(chunk_doc)
@@ -432,6 +603,13 @@ if __name__ == "__main__":
                              "load your own product catalogue into the knowledge base.")
     parser.add_argument("--limit", type=int, default=200,
                         help="Maximum pages to index from --site (default 200).")
+    parser.add_argument("--refresh", action="store_true",
+                        help="re-check pages older than --max-age and re-embed only "
+                             "those whose content actually changed")
+    parser.add_argument("--stale", action="store_true",
+                        help="report how much of the index is out of date, change nothing")
+    parser.add_argument("--max-age", type=int, default=None, metavar="DAYS",
+                        help="how old a page may be before --refresh re-checks it")
     parser.add_argument("--no-kg", action="store_true",
                         help="Skip knowledge-graph extraction. One LLM call per page is "
                              "saved, which matters on a bulk load: 200 pages against a "
@@ -441,6 +619,23 @@ if __name__ == "__main__":
     if args.no_kg:
         config.INDEX_BUILD_KG = False
         logging.info("Knowledge-graph extraction disabled for this run.")
+
+    if args.stale or args.refresh:
+        max_age = args.max_age if args.max_age is not None else config.INDEX_MAX_AGE_DAYS
+        if args.stale:
+            pages = indexed_pages()
+            old_pages = stale_pages(max_age)
+            print(f"indexed pages : {len(pages)}")
+            print(f"stale (>{max_age}d) : {len(old_pages)}")
+            for u in old_pages[:15]:
+                print(f"   {u}")
+            if len(old_pages) > 15:
+                print(f"   ... and {len(old_pages) - 15} more")
+            if old_pages:
+                print(f"\nRefresh them:  python indexer.py --refresh --max-age {max_age}")
+        else:
+            refresh_index(max_age_days=max_age, limit=args.limit)
+        sys.exit(0)
 
     # --site needs no search API: the sitemap says what exists, so this branch
     # is checked before the Google key requirement below. Indexing your own

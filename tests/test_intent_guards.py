@@ -326,3 +326,64 @@ def test_year_guard_did_not_break_time_sensitivity():
     """
     assert is_time_sensitive("best mutual funds in 2026", current_year=2026)
     assert not is_time_sensitive("who won the 2011 world cup", current_year=2026)
+
+
+# ---------------------------------------------------------------
+# A production request phrased as a procedure is still a production request
+# ---------------------------------------------------------------
+# Live failure: "we have to plan online digital campaign for NAT B product of
+# Mega we care, how we can proceed it?" was classified `how_to`, which is not
+# in the task_request override list — so the deterministic research-the-SUBJECT
+# path (invariant 38) never ran. It searched "how to plan an online digital
+# campaign" and returned Harvard Business School, Adobe and GoDaddy marketing
+# blogs, then wrote a plan describing the product with a competitor's
+# plant-based positioning and a landing page on an invented domain.
+
+def test_a_campaign_request_phrased_as_a_procedure_is_a_task():
+    q = ("we have to plan online digital campaign for NAT B product of "
+         "Mega we care, how we can proceed it?")
+    assert looks_like_task_request(q)
+
+
+def test_a_genuine_procedure_is_not_a_task_request():
+    """The override only fires when looks_like_task_request agrees."""
+    for q in ("how do I install Python on Windows",
+              "how to change a bicycle tyre",
+              "how does photosynthesis work"):
+        assert not looks_like_task_request(q)
+
+
+# --- What the subject search actually gets --------------------------------
+
+def test_a_single_letter_designation_survives():
+    """
+    "NAT B" became "NAT" because tokens shorter than two characters were
+    dropped — and NAT is a different product. Same class as Nat C / Omega 3.
+    """
+    out = subject_of_task("plan a campaign for NAT B of Mega We Care", "NAT B")
+    assert "NAT B" in out
+
+
+def test_a_trailing_category_noun_is_removed_from_the_entity():
+    """Models return "NAT B product"; the extra word dilutes the search."""
+    out = subject_of_task("plan a campaign for NAT B product", "NAT B product")
+    assert "product" not in out.lower()
+    assert "NAT B" in out
+
+
+def test_procedural_framing_is_stripped_from_the_subject():
+    out = subject_of_task(
+        "we have to plan online digital campaign for NAT B of Mega we care, "
+        "how we can proceed it?", "NAT B").lower()
+    for noise in ("have to", "how", "proceed", "campaign", "digital", "online"):
+        assert noise not in out
+
+
+def test_the_brand_keeps_its_internal_we():
+    """
+    "we" is a pronoun AND a word inside "Mega We Care". The phrase "we have to"
+    is stripped by _TASK_NOISE instead, which leaves the brand intact.
+    """
+    out = subject_of_task(
+        "we have to plan a campaign for NAT B of Mega We Care", "NAT B").lower()
+    assert "mega we care" in out

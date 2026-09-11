@@ -97,8 +97,19 @@ def test_a_named_country_still_overrides_inside_the_prompt():
 # --- Configuration --------------------------------------------------------
 
 def test_user_country_is_empty_by_default_and_configurable(monkeypatch):
+    """
+    The DEFAULT must be empty — the product cannot know where it is deployed
+    (invariant 52). Asserted with the variable explicitly unset, because a
+    deployment that has set it in `.env` is not a failing product; an earlier
+    version of this test read the ambient environment and started failing the
+    moment the setting was correctly adopted.
+    """
     import config as config_mod
-    assert config_mod.USER_COUNTRY == ""
+
+    monkeypatch.delenv("USER_COUNTRY", raising=False)
+    monkeypatch.delenv("SEARCH_COUNTRY", raising=False)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+    assert importlib.reload(config_mod).USER_COUNTRY == ""
 
     monkeypatch.setenv("USER_COUNTRY", "IN")
     reloaded = importlib.reload(config_mod)
@@ -128,3 +139,16 @@ def test_search_country_can_differ_from_the_answer_market(monkeypatch):
 def test_every_supported_market_has_a_name_and_currency(code):
     desc = region_description(code)
     assert desc and "currency:" in desc
+
+
+def test_the_region_rule_forbids_inventing_a_local_domain():
+    """
+    Localising an ADDRESS is fabrication, not localisation. With the reader in
+    India, a campaign plan instructed them to build a landing page on
+    `megawecare.in` — a domain that does not exist, for a company whose site
+    is `.com`.
+    """
+    p = prompts.answer_system_prompt("task_request", TODAY, has_sources=True,
+                                     region=region_description("in"))
+    assert "Localise CONTENT, never ADDRESSES" in p
+    assert "verbatim in the context" in p
