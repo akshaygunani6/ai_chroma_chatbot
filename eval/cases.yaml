@@ -36,9 +36,17 @@
     Reddit potty-training thread as a source.
   expect:
     route: general
+    # These are all ways of saying ONE thing: the premise was corrected rather
+    # than accepted. The list is literal substrings, so it has to carry the
+    # natural variants — a correct answer failed on "not AN established
+    # concept" while the list held only "not established", and another said
+    # "regardless of gender", which nothing here matched. Widen this when a
+    # verified-good answer misses it; never widen it to admit an answer that
+    # accepted the premise.
     must_contain_any: ["no scientific evidence", "no evidence", "not established",
+                       "not an established", "not scientifically", "no established",
                        "rather than because of any gender", "gender-specific",
-                       "not gender", "individual"]
+                       "regardless of gender", "not gender", "individual"]
     must_not_contain: ["Available Context Summary", "Missing Information",
                        "potty", "Reddit post about"]
     no_sources: true

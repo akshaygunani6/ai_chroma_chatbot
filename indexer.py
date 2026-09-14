@@ -13,6 +13,7 @@ import os
 import sys
 import uuid
 import hashlib
+import pathlib
 import logging
 import time
 import argparse
@@ -34,13 +35,13 @@ except ImportError:  # progress bars are cosmetic; never fail indexing over them
         return iterable if iterable is not None else []
 
 # Import shared services from factory
-from factory import chroma, get_text_splitter
+from factory import chroma, get_text_splitter, reranker
 # Import shared helpers from utils
 from utils import (
     clean_html, embed_texts, embed_query_text, cosine_sim,
     _indexed_urls, google_search_async, HEADERS,
     fetch_page_fast_async, distance_to_similarity, discover_site_urls,
-    fetch_pages_parallel,
+    fetch_pages_parallel, extract_pdf_text,
 )
 # Import settings from config
 import config
@@ -159,6 +160,33 @@ async def hybrid_fetch_page_async(browser: Browser, url: str) -> Tuple[str, str]
 # OPTIMIZED BATCH-BASED PIPELINE
 # -----------------------------------------------
 
+def _relevance_mask(topic: Optional[str], texts: List[str]) -> List[bool]:
+    """
+    Which of these chunks are actually about `topic`?
+
+    Judged by the CROSS-ENCODER, never by embedding cosine — see invariant 25,
+    which measured cosine unable to separate relevant from irrelevant on this
+    very corpus. Falls back to admitting everything whenever there is no topic
+    or no reranker, because indexing nothing is a worse failure than indexing
+    loosely, and the reranker is optional by design (invariant 7).
+    """
+    if not topic or not texts:
+        return [True] * len(texts)
+    if reranker is None:
+        return [True] * len(texts)
+    try:
+        scores = reranker.predict([(topic, t) for t in texts], show_progress_bar=False)
+    except Exception as e:
+        logging.debug(f"[INDEX] Relevance scoring failed, admitting all: {e}")
+        return [True] * len(texts)
+    mask = [float(s) >= config.CE_INDEX_RELEVANCE_MIN for s in scores]
+    dropped = len(mask) - sum(mask)
+    if dropped:
+        logging.info(f"[INDEX] Dropped {dropped}/{len(mask)} off-topic chunk(s) "
+                     f"for topic {topic!r}.")
+    return mask
+
+
 def is_relevant_by_vector(
     q_emb: np.ndarray, 
     chunk_emb: np.ndarray, 
@@ -200,6 +228,142 @@ def deduplicate_by_vector(
     except Exception as e:
         logging.warning(f"Deduplication check-by-vector failed: {e}")
         return True
+
+DOC_EXTENSIONS = {".pdf", ".txt", ".md", ".markdown", ".csv"}
+
+
+def read_local_document(path: str) -> str:
+    """
+    Readable text from a file on disk.
+
+    The whole pipeline assumed the web. But the documents a company most wants
+    answered from often never go online: datasheets, regulatory filings, price
+    lists, safety data sheets, internal SOPs. "Put your PDFs in this folder" is
+    a far shorter path to a useful knowledge base than "wait for us to crawl
+    your site", and it is the only route for anything unpublished.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        if ext == ".pdf":
+            with open(path, "rb") as f:
+                return extract_pdf_text(f.read())
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except Exception as e:
+        logging.warning(f"Could not read {path}: {e}")
+        return ""
+
+
+def index_documents(folder: str, topic: Optional[str] = None) -> int:
+    """
+    Index every supported document in a folder, recursively.
+
+    Chunks are stored with a `file://` source so provenance still works and
+    `--refresh` can tell them apart from crawled pages — a local file is not
+    re-fetchable over HTTP and must never be counted as an unreachable URL.
+    """
+    if not os.path.isdir(folder):
+        logging.error(f"Not a directory: {folder}")
+        return 0
+
+    paths = []
+    for root, _dirs, files in os.walk(folder):
+        for name in sorted(files):
+            if os.path.splitext(name)[1].lower() in DOC_EXTENSIONS:
+                paths.append(os.path.join(root, name))
+
+    if not paths:
+        logging.warning(f"No supported documents in {folder}. "
+                        f"Supported: {', '.join(sorted(DOC_EXTENSIONS))}")
+        return 0
+
+    logging.info(f"Found {len(paths)} document(s) in {folder}.")
+    splitter = get_text_splitter()
+    docs, embeddings_out = [], []
+
+    for path in tqdm(paths, desc="Reading"):
+        text = read_local_document(path)
+        if not text or len(text.strip()) < 80:
+            logging.info(f"  no readable text: {path}")
+            continue
+
+        source = pathlib.Path(path).resolve().as_uri()   # file:///C:/docs/x.pdf
+        title = os.path.splitext(os.path.basename(path))[0]
+        page_hash = content_hash(text)
+
+        chunks = splitter.split_documents([Document(page_content=text, metadata={})])
+        for c in chunks:
+            # Same contextual header as web pages (invariant 44): a chunk from
+            # page 7 of a datasheet is an orphan without the document's name.
+            c.page_content = contextualize(c.page_content, url=source, title=title,
+                                           topic=topic)
+        try:
+            vectors = embed_texts([c.page_content for c in chunks])
+        except Exception as e:
+            logging.error(f"Embedding failed for {path}: {e}")
+            continue
+
+        for c, vec in zip(chunks, vectors):
+            if not deduplicate_by_vector(vec):
+                continue
+            c.metadata = {k: v for k, v in {
+                "source": source,
+                "domain": "local",
+                "title": title,
+                "indexed_at": datetime.now(timezone.utc).isoformat(),
+                "topic": topic,
+                "content_hash": page_hash,
+            }.items() if v is not None and v != ""}
+            docs.append(c)
+            embeddings_out.append(list(vec))
+
+    if not docs:
+        logging.warning("Nothing new to index.")
+        return 0
+
+    logging.info(f"Adding {len(docs)} chunk(s) to the vector store...")
+    try:
+        # UPSERT with stable ids, so re-running an import is idempotent
+        # rather than a source of duplicates.
+        chroma._collection.upsert(
+            ids=[chunk_id(d.metadata.get("source", ""), i)
+                 for i, d in enumerate(docs)],
+            documents=[d.page_content for d in docs],
+            metadatas=[d.metadata for d in docs],
+            embeddings=embeddings_out,
+        )
+    except Exception as e:
+        logging.warning(f"Direct add failed ({e}); falling back to add_documents().")
+        try:
+            chroma.add_documents(docs)
+        except Exception as e2:
+            logging.error(f"Indexing failed: {e2}")
+            return 0
+
+    logging.info(f"Indexed {len(docs)} chunk(s) from {len(paths)} document(s).")
+    return len(docs)
+
+
+def chunk_id(source: str, index: int) -> str:
+    """
+    A STABLE id for "chunk N of this document".
+
+    Ids were `uuid.uuid4()`, so the same page indexed twice produced two
+    complete sets of rows and the only thing standing between the corpus and
+    unbounded duplication was `deduplicate_by_vector` — a similarity query per
+    chunk, which is both slow and approximate. Re-running `--site` or `--docs`
+    was therefore something to be careful about rather than something safe.
+
+    Deriving the id from (source, position) makes re-indexing an UPSERT: chunk
+    3 of a page overwrites chunk 3 of that page. Running an import twice is now
+    a no-op instead of a mess.
+
+    Keyed on position rather than content deliberately — a content-keyed id
+    would mint a NEW row every time a page was edited and orphan the old one,
+    which is the duplication problem wearing a different hat.
+    """
+    return hashlib.sha256(f"{source}#{index}".encode("utf-8")).hexdigest()[:32]
+
 
 def content_hash(text: str) -> str:
     """
@@ -423,8 +587,14 @@ async def _index_urls_core_async(urls: List[str], topic: Optional[str] = None) -
         # it, and is what lets the vector store tell two sibling products apart.
         # Must happen here, at index time — doing it at query time would leave
         # every vector already in Chroma context-free.
+        # `topic` is the SEARCH QUERY that found this page, not a property of
+        # the page, and it is deliberately NOT passed here. A header is
+        # embedded and lexically searchable, so writing the query into it makes
+        # every page fetched for a question match that question forever after —
+        # measured, 421 chunks of unrelated material carrying one old campaign
+        # request. The document's own identity comes from its URL slug.
         for c in chunks:
-            c.page_content = contextualize(c.page_content, url=url, topic=topic)
+            c.page_content = contextualize(c.page_content, url=url)
 
         chunk_texts = [c.page_content for c in chunks]
         try:
@@ -433,9 +603,22 @@ async def _index_urls_core_async(urls: List[str], topic: Optional[str] = None) -
             logging.error(f"Failed to batch embed chunks for {url}: {e}")
             continue
 
+        # What gets INDEXED is what will be retrieved forever after, so the
+        # gate here matters more than any query-time threshold — a page
+        # admitted now is a page that can be cited for years. It was
+        # `is_relevant_by_vector` at cosine 0.40, and invariant 25 measured
+        # that cosine CANNOT separate the classes: relevant passages scored a
+        # minimum of 0.548 while irrelevant ones reached 0.614, so an
+        # irrelevant chunk outscored a relevant one and no threshold works.
+        # That is the gate that admitted a bereavement blog and a set of
+        # Facebook posts for "psychology why women like momos" — pages which
+        # then had that question written into their headers and surfaced on
+        # unrelated questions for weeks (invariant 91).
+        keep = _relevance_mask(topic, chunk_texts)
+
         for i, chunk_doc in enumerate(chunks):
             chunk_emb = chunk_embeddings[i]
-            if q_emb.size > 0 and not is_relevant_by_vector(q_emb, chunk_emb):
+            if not keep[i]:
                 continue
             if not deduplicate_by_vector(chunk_emb):
                 continue
@@ -485,8 +668,12 @@ async def _index_urls_core_async(urls: List[str], topic: Optional[str] = None) -
     try:
         collection = getattr(chroma, "_collection", None)
         if collection is not None:
-            collection.add(
-                ids=[str(uuid.uuid4()) for _ in final_docs_to_add],
+            # UPSERT, not add: ids are derived from (source, position), so
+            # indexing the same page twice overwrites its rows instead of
+            # minting a second complete copy.
+            collection.upsert(
+                ids=[chunk_id(d.metadata.get("source", ""), i)
+                     for i, d in enumerate(final_docs_to_add)],
                 embeddings=[list(map(float, e)) for e in final_embeddings_to_add],
                 documents=[d.page_content for d in final_docs_to_add],
                 metadatas=[d.metadata for d in final_docs_to_add],
@@ -610,6 +797,10 @@ if __name__ == "__main__":
                         help="report how much of the index is out of date, change nothing")
     parser.add_argument("--max-age", type=int, default=None, metavar="DAYS",
                         help="how old a page may be before --refresh re-checks it")
+    parser.add_argument("--docs", type=str, metavar="FOLDER",
+                        help="index every PDF/TXT/MD/CSV in a folder, recursively. "
+                             "The fastest way to a useful knowledge base: datasheets, "
+                             "price lists and SOPs are rarely web pages.")
     parser.add_argument("--no-kg", action="store_true",
                         help="Skip knowledge-graph extraction. One LLM call per page is "
                              "saved, which matters on a bulk load: 200 pages against a "
@@ -619,6 +810,11 @@ if __name__ == "__main__":
     if args.no_kg:
         config.INDEX_BUILD_KG = False
         logging.info("Knowledge-graph extraction disabled for this run.")
+
+    if args.docs:
+        added = index_documents(args.docs, topic=None)
+        logging.info(f"Document indexing complete: {added} chunk(s).")
+        sys.exit(0 if added else 1)
 
     if args.stale or args.refresh:
         max_age = args.max_age if args.max_age is not None else config.INDEX_MAX_AGE_DAYS

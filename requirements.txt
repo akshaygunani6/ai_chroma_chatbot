@@ -68,3 +68,9 @@ tqdm>=4.66,<5.0                    # used by indexer.py progress bars
 # queries/day free, which is a second ceiling alongside the LLM token cap and
 # is hit sooner. Optional: utils.web_search degrades to Google-only without it.
 ddgs>=9.16
+
+# PDF text extraction. The pipeline could only read HTML: a 764KB PDF
+# yielded 0 characters, and the documents clients most want answered from
+# — datasheets, price lists, SOPs, regulatory filings — are rarely web
+# pages. Pure Python and MIT, so no system dependency to install.
+pypdf>=6.0

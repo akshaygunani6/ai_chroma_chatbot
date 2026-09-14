@@ -266,6 +266,34 @@ for key, default in (("messages", []), ("convo_history", []), ("pending", None))
     if key not in st.session_state:
         st.session_state[key] = default
 
+# --- Persistent history --------------------------------------------------
+# `st.session_state` is browser memory: a refresh emptied it. The answers this
+# product works hardest to get right — sourced, grounded, with provenance —
+# are exactly the ones a user wants to return to, and one that cannot be found
+# again might as well not have been given.
+#
+# The session id lives in the URL, so a refresh keeps it and a new tab starts
+# clean. It separates sessions on a shared instance; it is NOT authentication
+# and does not pretend to be.
+import conversations as conv
+
+if "session_id" not in st.session_state:
+    sid = st.query_params.get("s")
+    st.session_state.session_id = sid or conv.new_session_id()
+    st.query_params["s"] = st.session_state.session_id
+
+if "conversation_id" not in st.session_state:
+    st.session_state.conversation_id = conv.create(st.session_state.session_id)
+    # Reopening the app resumes the most recent conversation rather than
+    # presenting an empty window beside a sidebar full of past ones.
+    previous = conv.recent(st.session_state.session_id, limit=1)
+    if previous and not st.session_state.messages:
+        st.session_state.conversation_id = previous[0]["id"]
+        for m in conv.messages(previous[0]["id"]):
+            st.session_state.messages.append(
+                {"role": m["role"], "content": m["content"], "stats": m["stats"]})
+        st.session_state.convo_history = conv.convo_history(previous[0]["id"])
+
 # ---------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------
@@ -410,9 +438,34 @@ with st.sidebar:
         st.caption(f"Learning stats unavailable: {e}")
 
     st.divider()
-    st.markdown("### 💬 Session")
-    st.caption(f"{len(st.session_state.messages)} messages")
-    if st.button("🧹  Clear conversation", use_container_width=True):
+    st.markdown("### 💬 Conversations")
+    if st.button("✚  New conversation", use_container_width=True):
+        st.session_state.conversation_id = conv.create(st.session_state.session_id)
+        st.session_state.messages = []
+        st.session_state.convo_history = []
+        st.rerun()
+
+    # Past conversations survive a refresh; the current one is marked.
+    try:
+        for row in conv.recent(st.session_state.session_id, limit=12):
+            current = row["id"] == st.session_state.conversation_id
+            label = f"{'▸ ' if current else ''}{row['title']}"
+            if st.button(label, key=f"conv-{row['id']}", use_container_width=True,
+                         disabled=current):
+                st.session_state.conversation_id = row["id"]
+                st.session_state.messages = [
+                    {"role": m["role"], "content": m["content"], "stats": m["stats"]}
+                    for m in conv.messages(row["id"])]
+                st.session_state.convo_history = conv.convo_history(row["id"])
+                st.rerun()
+    except Exception as e:
+        st.caption(f"History unavailable: {e}")
+
+    st.caption(f"{len(st.session_state.messages)} messages in this conversation")
+    if st.session_state.messages and st.button("🗑  Delete this conversation",
+                                               use_container_width=True):
+        conv.delete(st.session_state.conversation_id)
+        st.session_state.conversation_id = conv.create(st.session_state.session_id)
         st.session_state.messages = []
         st.session_state.convo_history = []
         st.rerun()
@@ -476,6 +529,7 @@ st.session_state.pending = None
 if prompt:
     st.session_state.messages.append({"role": "user", "content": prompt})
     st.session_state.convo_history.append(f"User: {prompt}")
+    conv.add_message(st.session_state.conversation_id, "user", prompt)
     with st.chat_message("user"):
         st.markdown(prompt)
 
@@ -502,6 +556,11 @@ if prompt:
                  "question": prompt}
             )
             st.session_state.convo_history.append(f"Assistant: {answer}")
+            # Provenance is stored with the text, so a reopened conversation
+            # keeps its badges — an answer replayed without its sources is an
+            # unattributed claim.
+            conv.add_message(st.session_state.conversation_id, "assistant",
+                             answer, stats=stats)
             # Re-run so the feedback controls render against a stored message.
             st.rerun()
             # Keep the history window small; it is only used for pronoun resolution.

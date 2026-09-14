@@ -11,7 +11,8 @@ from retrieval import (
     BM25, tokenize, reciprocal_rank_fusion, lexical_query_terms,
     chunk_header, contextualize, strip_header, title_from_url,
     looks_like_followup, resolve_followup, recall_at_k, mean_reciprocal_rank,
-    contains_term, casing_variants,
+    contains_term, casing_variants, designations, name_tokens, same_subject,
+    designated_names, spread_across_sources,
 )
 
 
@@ -454,3 +455,304 @@ def test_short_or_empty_text_is_safe():
 def test_score_stays_in_range():
     stuffed = "$10 20% 30kg 40km 50 hours " * 40
     assert 0.0 <= substance_score(stuffed) <= 1.0
+
+
+# --- Freshness: metadata that was stored and never read -------------------
+# Every chunk has carried an `indexed_at` timestamp since the beginning and
+# NOTHING read it. For "top gaining stocks today", a passage captured three
+# weeks ago and one captured this morning scored identically — the corpus held
+# exactly what was needed to prefer the fresher one and discarded it.
+
+import datetime as _dt  # noqa: E402
+from retrieval import freshness_score  # noqa: E402
+
+
+def _ago(days: float) -> str:
+    return (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=days)).isoformat()
+
+
+def test_a_chunk_indexed_today_scores_highest():
+    assert freshness_score(_ago(0)) == pytest.approx(1.0, abs=0.01)
+
+
+def test_one_half_life_scores_half():
+    assert freshness_score(_ago(30), half_life_days=30) == pytest.approx(0.5, abs=0.02)
+
+
+def test_older_chunks_score_lower_monotonically():
+    scores = [freshness_score(_ago(d), half_life_days=30) for d in (0, 15, 30, 90)]
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_decay_is_smooth_not_a_cliff():
+    """
+    A cutoff makes a chunk worthless the day after a threshold, which is wrong:
+    a month-old product page is still largely true, just less certainly so.
+    """
+    a, b = freshness_score(_ago(29), half_life_days=30), freshness_score(_ago(31), half_life_days=30)
+    assert abs(a - b) < 0.05
+
+
+def test_missing_or_unparseable_timestamps_are_neutral():
+    """A chunk must never be punished for metadata the indexer failed to write."""
+    for bad in (None, "", "not-a-date", "2026-13-45T99:99:99"):
+        assert freshness_score(bad) == 1.0
+
+
+def test_a_naive_timestamp_is_treated_as_utc():
+    naive = (_dt.datetime.now() - _dt.timedelta(days=30)).isoformat()
+    assert 0.0 < freshness_score(naive, half_life_days=30) <= 1.0
+
+
+def test_a_future_timestamp_does_not_exceed_one():
+    future = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=5)).isoformat()
+    assert freshness_score(future) <= 1.0
+
+
+def test_freshness_is_configurable_and_conditional():
+    """
+    Applied only to time-sensitive questions: for "what is the dosage of X" the
+    older chunk is just as true, and preferring recency there is noise.
+    """
+    import config
+    assert config.FRESHNESS_WEIGHT >= 0
+    assert config.FRESHNESS_HALF_LIFE_DAYS > 0
+    src = open("rag_core.py", encoding="utf-8").read()
+    assert "is_time_sensitive(query)" in src
+    assert "FRESHNESS_WEIGHT" in src
+
+
+# --- Designations: a one-character token can be the whole product name ------
+# Invariant 79 fixed this in `subject_of_task` ("NAT B" was becoming "NAT").
+# The same length filter was still live in TWO more places, both of which decide
+# what gets retrieved and what counts as the same question.
+
+def test_a_designation_is_recognised_by_its_casing():
+    assert designations("plan campaign for Nat C") == {"c"}
+    assert designations("NAT B product") == {"b"}
+    assert designations("Omega 3") == {"3"}
+
+
+def test_lowercase_prose_holds_no_designations():
+    """Otherwise every sentence contributes a stray letter as a name."""
+    assert designations("what is the dosage") == set()
+    assert designations("how do i control diabetes") == set()
+
+
+def test_articles_and_pronouns_are_not_designations():
+    """A leading "A" or "I" is orthography, not a product suffix."""
+    assert "a" not in designations("A guide to vitamin D")
+    assert "i" not in designations("I need a plan")
+
+
+def test_a_designation_cannot_match_inside_a_word():
+    assert designations("BComplex") == set()
+    assert designations("PLAN") == set()
+
+
+def test_name_tokens_keeps_the_designation():
+    """
+    This is the token the whole product family turns on. Without it "Nat C"
+    and "Nat B" are the same subject.
+    """
+    assert name_tokens("plan campaign for Nat C") == {"nat", "c"}
+    assert name_tokens("plan campaign for Nat B") == {"nat", "b"}
+
+
+def test_name_tokens_keeps_a_bare_number():
+    """The 3 in "Omega 3" is the name; it was being discarded as too short."""
+    assert "3" in name_tokens("Omega 3 dosage")
+
+
+def test_siblings_are_not_the_same_subject():
+    """
+    Invariant 50: `find_curated_answer` matches on embedding similarity and runs
+    BEFORE retrieval, intent detection and every API call, so nothing downstream
+    can catch a wrong hit. These two sentences are one CHARACTER apart and embed
+    almost identically — an answer approved for one product would be served,
+    verbatim and confidently, for the other.
+    """
+    assert not same_subject("plan campaign for Nat C of mega we care",
+                            "plan campaign for Nat B of mega we care")
+    assert not same_subject("benefits of vitamin C", "benefits of vitamin D")
+
+
+def test_an_honest_rephrasing_still_matches():
+    """The gate must not become so strict that curated answers never fire."""
+    assert same_subject("plan campaign for Nat C of mega we care",
+                        "help me plan an online campaign for Nat C")
+
+
+def test_the_lexical_channel_searches_for_the_whole_name():
+    """
+    The precision channel keyed on "nat" alone, which by invariant 45's
+    substring rule cannot separate NAT C from NAT B — or from "natural". The
+    designation goes in as part of the PHRASE, never as a bare letter: "c" on
+    its own matched *vitamin C* on a protein blog and "b" matched *Plan B* on
+    Reddit, which is precisely the noise invariant 46 keeps out.
+    """
+    terms = lexical_query_terms("plan campaign for Nat C of mega we care")
+    assert "nat c" in terms
+    assert "c" not in terms and "nat" not in terms
+
+
+def test_siblings_produce_different_lexical_keys():
+    assert "nat c" in lexical_query_terms("plan campaign for Nat C")
+    assert "nat b" in lexical_query_terms("plan campaign for Nat B")
+
+
+def test_the_entity_path_keeps_the_designation_too():
+    assert lexical_query_terms("plan campaign for Nat C", entity="Nat C") == ["nat c"]
+
+
+def test_ordinary_short_words_are_still_dropped():
+    """Only a DESIGNATION earns the exception; "to"/"of" do not."""
+    terms = lexical_query_terms("how to control diabetes")
+    assert all(len(t) >= 3 or t.isdigit() for t in terms)
+
+
+# --- A designation only discriminates while attached to its name -----------
+
+def test_designated_names_reads_the_phrase():
+    assert designated_names("plan campaign for Nat C of mega we care") == ["nat c"]
+    assert designated_names("Omega 3 benefits") == ["omega 3"]
+    assert designated_names("NAT B product") == ["nat b"]
+
+
+def test_lowercase_prose_yields_no_phrase():
+    assert designated_names("how to control diabetes") == []
+    assert designated_names("what is the dosage") == []
+
+
+def test_a_phrase_matches_however_the_page_separates_it():
+    """
+    "NAT C" in body text, "nat-c" in a URL slug, "Nat C" in a contextual
+    header — `$contains` matches bytes, so every spelling must be asked for.
+    """
+    for text in ("NAT C is a vitamin supplement",
+                 "Buy Nat-C Ester today",
+                 "[Nat C — megawecare.com]"):
+        assert contains_term(text, "nat c"), text
+
+
+def test_a_phrase_does_not_match_a_sibling_or_a_coincidence():
+    assert not contains_term("NAT B fizzy", "nat c")
+    assert not contains_term("vitamin C and natural sources", "nat c")
+
+
+def test_casing_variants_cover_the_hyphenated_and_title_spellings():
+    v = casing_variants("nat c")
+    for spelling in ("nat c", "Nat C", "NAT C", "nat-c", "NAT-C"):
+        assert spelling in v, spelling
+
+
+# --- A chunk header carries the DOCUMENT's identity, never the query -------
+# Measured on the live store: 421 chunks of unrelated material (uschamber.com
+# business ideas, LinkedIn, a protein blog) carried the header
+# "[help me to create a online digital campaign for nat b product for
+# megawecare — linkedin.com]". The header is embedded AND lexically
+# searchable, so every page fetched while researching a question matched that
+# question forever after — and "nat b" then looked corpus-wide, which disabled
+# the precision channel for the one name it most needed to find.
+
+def test_a_query_shaped_topic_is_refused():
+    header = chunk_header(url="https://linkedin.com/x/y",
+                          topic="help me to create a online digital campaign for nat b")
+    assert "campaign" not in header
+    assert "linkedin.com" in header
+
+
+def test_question_words_are_refused_however_short():
+    assert "dosage" not in chunk_header(url="https://x.com/a/b",
+                                        topic="what is the dosage")
+
+
+def test_a_real_descriptor_is_still_kept():
+    header = chunk_header(url="https://megawecare.com/products/nat-b",
+                          topic="vitamin B complex")
+    assert "vitamin B complex" in header
+    assert "Nat B" in header
+
+
+def test_the_slug_alone_still_identifies_the_document():
+    assert chunk_header(url="https://megawecare.com/products/nat-b") == "Nat B — megawecare.com"
+
+
+# --- Coverage of SOURCES, not just of chunks -------------------------------
+# Relevance ranking concentrates. Measured on "which bank has the lowest car
+# loan interest rate in India": four comparison pages were read and the top
+# eight chunks came from TWO of them, so the answer named two banks and
+# stopped. No aggregator lists the whole market, so source coverage IS answer
+# coverage for a ranking question.
+
+def test_no_single_source_may_dominate_the_context():
+    items = list("abcdefgh")
+    keys = ["s1", "s1", "s1", "s1", "s2", "s2", "s3", "s4"]
+    picked = spread_across_sources(items, keys, k=4, max_per_key=2)
+    assert picked == ["a", "b", "e", "f"]
+    assert len({keys[items.index(p)] for p in picked}) == 2
+
+
+def test_capped_items_backfill_rather_than_shrink_the_context():
+    """A thin result set must never be made thinner by the cap."""
+    items = list("abcd")
+    keys = ["s1"] * 4
+    assert spread_across_sources(items, keys, k=3, max_per_key=2) == ["a", "b", "c"]
+
+
+def test_relevance_order_is_preserved_within_the_cap():
+    items = list("abcdef")
+    keys = ["s1", "s2", "s1", "s2", "s3", "s3"]
+    picked = spread_across_sources(items, keys, k=6, max_per_key=1)
+    assert picked[:3] == ["a", "b", "e"], "best chunk from each source, in rank order"
+
+
+def test_spread_is_safe_on_edges():
+    assert spread_across_sources([], [], 5, 2) == []
+    assert spread_across_sources(list("abc"), ["s"] * 3, 0, 2) == []
+    assert spread_across_sources(list("abc"), ["s"] * 3, 3, 0) == list("abc")
+
+
+def test_a_missing_source_is_treated_as_one_bucket():
+    """Metadata is not guaranteed; a None source must not crash or bypass the cap."""
+    picked = spread_across_sources(list("abcd"), [None, None, "s2", "s3"], k=4, max_per_key=1)
+    assert picked[:3] == ["a", "c", "d"]
+
+
+# --- A lowercase question still names its subject --------------------------
+# The ordinary curated lookup: the STORED question was written properly
+# ("What is NAT B used for?") while the incoming one is typed all lowercase
+# ("what is nat b good for"), which yields no name tokens at all because there
+# are no capitals left to detect. Requiring both sides to detect the same names
+# rejected that pair at sim=0.925 and fell through to a 59.7s local answer for
+# a question already sitting in memory at zero cost.
+
+def test_a_lowercase_paraphrase_matches_a_stored_question():
+    assert same_subject("what is nat b good for", "What is NAT B used for?")
+    assert same_subject("is nat b safe in pregnancy",
+                        "Is NAT B safe to use during pregnancy and breastfeeding?")
+
+
+def test_containment_still_separates_the_siblings():
+    """
+    This is the swap invariant 50 exists to catch, and it is the whole reason
+    the rule is CONTAINMENT rather than "one side named nothing, allow it".
+    """
+    assert not same_subject("what is nat c good for", "What is NAT B used for?")
+    assert not same_subject("what is nat good for", "What is NAT B used for?")
+    assert not same_subject("zyntrix 200 dosage", "What is the dosage of Zyntrix 400?")
+
+
+def test_a_question_naming_nothing_matches_nothing_named():
+    assert not same_subject("what is the dosage", "What is the dosage of Zyntrix 400?")
+    assert not same_subject("what is vitamin d good for", "What is NAT B used for?")
+
+
+def test_two_named_questions_are_still_compared_exactly():
+    """
+    Unchanged: when BOTH sides name things they must match exactly, because
+    "campaign for X" and "campaign for X 400" are different questions.
+    """
+    assert not same_subject("plan campaign for Nat C", "plan campaign for Nat B")
+    assert same_subject("plan campaign for Nat C of mega we care",
+                        "help me plan an online campaign for Nat C")

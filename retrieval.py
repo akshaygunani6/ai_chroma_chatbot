@@ -39,6 +39,7 @@ retrieval maths stays unit-testable without loading BGE-large and a
 cross-encoder. Never import config, factory, utils or rag_core here.
 """
 
+import datetime as _dt
 import math
 import re
 from collections import Counter
@@ -197,6 +198,55 @@ best top good new latest cheap free online site website
 """.split())
 
 
+# A designation is one or two characters and is the ENTIRE difference between
+# two members of a product family: the B in "NAT B", the C in "Nova C", the 3
+# in "Omega 3". Every length filter in this module was written to discard short
+# tokens as noise, which is right for prose and catastrophic for a catalogue.
+# The signal is uppercase-or-numeric IN THE ORIGINAL TEXT — a lowercase "a" in
+# running prose is not a designation, and a token this short has no other way
+# to earn its place. Bounded on both sides so it cannot fire inside a word.
+_DESIGNATION_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z0-9][A-Z0-9]?)(?![A-Za-z0-9])")
+
+# The name a designation qualifies, plus the designation: "Nat C", "Omega 3",
+# "Plan B". Anchored on the designation's casing, so lowercase prose cannot
+# produce one.
+_DESIGNATED_NAME_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]+)[\s\-]+([A-Z0-9][A-Z0-9]?)(?![A-Za-z0-9])")
+
+
+def designations(text: str) -> set:
+    """
+    The one- and two-character DESIGNATIONS in `text`, lowercased.
+
+    See `_DESIGNATION_RE`. Stopwords are excluded so a sentence-leading "I" or
+    an article "A" is not mistaken for a product suffix.
+    """
+    return {m.group(1).lower() for m in _DESIGNATION_RE.finditer(text or "")
+            if m.group(1).lower() not in _STOPWORDS}
+
+
+def designated_names(text: str) -> List[str]:
+    """
+    Name-plus-designation PHRASES in `text`, lowercased: "nat c", "omega 3".
+
+    A designation is only discriminating while attached to what it qualifies.
+    On its own, "c" matches *vitamin C* on a protein blog and "b" matches
+    *Plan B* on Reddit — measured, both arrived in the pool and were exactly
+    the off-topic noise invariant 46 exists to keep out. "nat c" as a substring
+    is one of the most selective keys the corpus can be asked for.
+    """
+    out, seen = [], set()
+    for m in _DESIGNATED_NAME_RE.finditer(text or ""):
+        head, mark = m.group(1).lower(), m.group(2).lower()
+        if head in _STOPWORDS or mark in _STOPWORDS:
+            continue
+        phrase = f"{head} {mark}"
+        if phrase not in seen:
+            seen.add(phrase)
+            out.append(phrase)
+    return out
+
+
 def lexical_query_terms(query: str, entity: Optional[str] = None,
                         limit: int = 3,
                         extra_weak: Optional[Iterable[str]] = None) -> List[str]:
@@ -223,7 +273,15 @@ def lexical_query_terms(query: str, entity: Optional[str] = None,
     seen = set()
 
     for source in (entity or "", query or ""):
-        for tok in tokenize(source):
+        # `tokenize` drops everything under two characters and lowercases, so a
+        # designation never reaches the loop below. It is recovered from the
+        # ORIGINAL text, where its casing is still visible, and emitted as a
+        # PHRASE — the whole name, not the letter — then the bare head token is
+        # suppressed as redundant: "nat c" is strictly more selective than
+        # "nat", and the term budget is only three slots wide.
+        phrases = designated_names(source)
+        heads = {p.split()[0] for p in phrases}
+        for tok in phrases + [t for t in tokenize(source) if t not in heads]:
             if tok in seen or tok in weak:
                 continue
             # Single letters are noise; two-char tokens are kept only if numeric
@@ -327,6 +385,40 @@ def substance_score(text: str) -> float:
     return max(0.0, min(1.0, 0.6 * fig_density + 0.4 * prop_density - penalty))
 
 
+def freshness_score(indexed_at: Optional[str], half_life_days: float = 30.0,
+                    now: Optional[float] = None) -> float:
+    """
+    How recent is this chunk? 1.0 today, 0.5 at one half-life, approaching 0.
+
+    Every chunk has carried an `indexed_at` timestamp since the beginning and
+    NOTHING has ever read it. For a question like "top gaining stocks today" a
+    passage captured three weeks ago and one captured this morning were scored
+    identically — the corpus had the information needed to prefer the fresher
+    one and simply threw it away.
+
+    Smooth exponential decay rather than a cutoff. A cliff makes a chunk
+    worthless the day after some threshold, which is wrong: a month-old product
+    page is still largely true, just less certainly so.
+
+    Returns a NEUTRAL 1.0 when the timestamp is missing or unparseable, so a
+    chunk is never punished for metadata the indexer failed to write.
+    """
+    if not indexed_at:
+        return 1.0
+    try:
+        when = _dt.datetime.fromisoformat(str(indexed_at))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=_dt.timezone.utc)
+    except Exception:
+        return 1.0
+
+    current = now if now is not None else _dt.datetime.now(_dt.timezone.utc).timestamp()
+    age_days = max(0.0, (current - when.timestamp()) / 86400.0)
+    if half_life_days <= 0:
+        return 1.0
+    return float(2.0 ** (-age_days / half_life_days))
+
+
 def casing_variants(term: str) -> List[str]:
     """
     The spellings a case-SENSITIVE substring filter has to be asked about.
@@ -342,8 +434,16 @@ def casing_variants(term: str) -> List[str]:
     t = (term or "").strip()
     if not t:
         return []
+    # A multi-word term is written both ways in the wild — "NAT C" in body text
+    # and "nat-c" in a URL slug or a contextual header — and `$contains` matches
+    # bytes, so both separators have to be asked about explicitly. `.title()`
+    # matters here too: "nat c".capitalize() is "Nat c", which never matches the
+    # "Nat C" that is actually on the page.
+    forms = [t.lower(), t.capitalize(), t.title(), t.upper(), t]
+    if " " in t:
+        forms += [f.replace(" ", "-") for f in forms]
     seen, out = set(), []
-    for v in (t.lower(), t.capitalize(), t.upper(), t):
+    for v in forms:
         if v and v not in seen:
             seen.add(v)
             out.append(v)
@@ -384,11 +484,14 @@ def name_tokens(text: str) -> set:
     for m in re.finditer(r"[A-Za-z][A-Za-z0-9-]*|\d[\w-]*", prose):
         word, start = m.group(0), m.start()
         low = word.lower()
-        if low in _STOPWORDS or len(low) < 2:
+        if low in _STOPWORDS:
             continue
         if any(ch.isdigit() for ch in word):
             out.update(t for t in _TOKEN_RE.findall(low) if len(t) > 1 or t.isdigit())
         elif word[0].isupper() and start > 0:
+            # A one-character name is still a name: the C in "Nat C" is the only
+            # thing distinguishing it from "Nat B". Uppercase mid-text is the
+            # signal, and the stopword check above has already removed "I"/"A".
             out.add(low)
     return out
 
@@ -413,8 +516,24 @@ def same_subject(a: str, b: str, min_overlap: float = 0.7) -> bool:
     the questions themselves contain.
     """
     na, nb = name_tokens(a), name_tokens(b)
-    if na or nb:
+    if na and nb:
         return na == nb
+    if na or nb:
+        # Exactly one side names something. That is the ordinary case for a
+        # CURATED lookup: the stored question was written properly ("What is
+        # NAT B used for?") and the incoming one is typed all in lowercase
+        # ("what is nat b good for"), which yields no name tokens at all —
+        # there are no capitals left to detect. Requiring both sides to detect
+        # the same names rejected that pair outright, and it fell through to a
+        # 59.7s local answer for a question already sitting in memory.
+        #
+        # Containment is the safe test here, and it is asymmetric on purpose:
+        # the side that HAS names is the one making a claim, and the other must
+        # carry every one of those words. "what is nat c good for" holds "nat"
+        # but not "b", so the siblings still separate — which is the swap
+        # invariant 50 exists to catch.
+        named, other = (na, b) if na else (nb, a)
+        return all(contains_term(other, t) for t in named)
 
     ta, tb = set(tokenize(a)), set(tokenize(b))
     if not ta and not tb:
@@ -439,7 +558,12 @@ def contains_term(text: str, term: str) -> bool:
     """
     if not text or not term:
         return False
-    return re.search(rf"(?<![a-z0-9]){re.escape(term.lower())}(?![a-z0-9])",
+    # A phrase term ("nat c") must match however the page separates it — a
+    # space, a hyphen in a slug, or a line break in a table cell.
+    pattern = r"[\s\-]+".join(re.escape(p) for p in term.lower().split())
+    if not pattern:
+        return False
+    return re.search(rf"(?<![a-z0-9]){pattern}(?![a-z0-9])",
                      text.lower()) is not None
 
 
@@ -482,6 +606,37 @@ def title_from_url(url: str) -> str:
     return " ".join(out)
 
 
+# A document identity is a short NOUN PHRASE — a product name, an article
+# title. A user's question is long and verb-led, and stamping one onto a page
+# is corpus poisoning: the header is embedded AND lexically searchable, so
+# every page fetched while researching a question starts matching that
+# question. Measured on the live store: 421 chunks — uschamber.com business
+# ideas, LinkedIn, a protein blog — carried the header "[help me to create a
+# online digital campaign for nat b product for megawecare — linkedin.com]".
+# "nat b" then looked corpus-wide, which disabled the precision channel for
+# the one product name it most needed to find.
+_MAX_TOPIC_WORDS = 5
+_QUERY_SHAPED_RE = re.compile(
+    r"^\s*(?:what|which|who|whom|whose|when|where|why|how|is|are|was|were|do|does|"
+    r"did|can|could|should|would|will|help|tell|give|show|find|make|create|plan|"
+    r"write|build|suggest|explain|compare|list|i\b|we\b|my\b|our\b)\b",
+    re.IGNORECASE)
+
+
+def _usable_topic(topic: str) -> str:
+    """
+    `topic` if it reads as a document descriptor, "" if it reads as a query.
+
+    See `_MAX_TOPIC_WORDS`. Deliberately strict: a missing header costs a
+    little retrieval quality, while a wrong one actively poisons the corpus
+    and cannot be detected from the outside.
+    """
+    t = (topic or "").strip().strip("?.!")
+    if not t or len(t.split()) > _MAX_TOPIC_WORDS or _QUERY_SHAPED_RE.match(t):
+        return ""
+    return t
+
+
 def chunk_header(url: str = "", title: str = "", topic: str = "") -> str:
     """
     The one-line document identity prepended to every chunk before embedding.
@@ -504,7 +659,7 @@ def chunk_header(url: str = "", title: str = "", topic: str = "") -> str:
         if m:
             domain = m.group(1).lower().removeprefix("www.")
 
-    bits = [b for b in (name, (topic or "").strip(), domain) if b]
+    bits = [b for b in (name, _usable_topic(topic), domain) if b]
     # Drop a topic that merely repeats the title; duplicated tokens skew BM25
     # term frequency and make the header look like the most important sentence
     # in the chunk.
@@ -695,3 +850,49 @@ def _key(item: object) -> str:
     s = str(item or "").strip().lower()
     s = re.sub(r"^https?://(www\.)?", "", s)
     return s.split("?")[0].rstrip("/")
+
+
+def spread_across_sources(items: List, keys: List[str], k: int,
+                          max_per_key: int) -> List:
+    """
+    Up to `k` items in their existing (relevance) order, taking at most
+    `max_per_key` from any one source.
+
+    Relevance ranking alone concentrates: measured on "which bank has the
+    lowest car loan interest rate", four comparison pages were read and the
+    top eight chunks came from just TWO of them, so the answer could only name
+    the banks those two pages happened to list. For a question that ranks
+    across providers this is the difference between a two-item answer and a
+    real comparison — each aggregator carries a different subset of the market,
+    so coverage of SOURCES is coverage of the answer.
+
+    Deliberately not a replacement for MMR, which suppresses near-duplicate
+    passages within a source. This caps how much any single source can
+    dominate, which MMR cannot express: two chunks from one page can be
+    lexically diverse and still leave five other pages unread.
+
+    If the cap leaves fewer than `k`, the best remaining items backfill
+    regardless of source — a thin result set must never be made thinner.
+    """
+    if k <= 0 or not items:
+        return []
+    if max_per_key <= 0:
+        return list(items[:k])
+
+    counts: dict = {}
+    chosen, held_back = [], []
+    for item, key in zip(items, keys):
+        bucket = key or ""
+        if counts.get(bucket, 0) < max_per_key:
+            counts[bucket] = counts.get(bucket, 0) + 1
+            chosen.append(item)
+            if len(chosen) == k:
+                return chosen
+        else:
+            held_back.append(item)
+
+    for item in held_back:
+        if len(chosen) == k:
+            break
+        chosen.append(item)
+    return chosen

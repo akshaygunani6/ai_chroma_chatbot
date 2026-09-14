@@ -24,6 +24,18 @@ import logging
 import sys
 import time
 
+# A piped or redirected stdout on Windows defaults to cp1252, and this report
+# is full of box-drawing rules, bullets and rupee/euro signs — so the tool
+# crashed with UnicodeEncodeError the moment anyone did `python ask.py ... |
+# more` or `> out.txt`, which is exactly when a long diagnostic is most useful.
+# `errors="replace"` rather than a hard UTF-8 guarantee: a mangled character in
+# a diagnostic is a nuisance, a traceback instead of the diagnosis is not.
+for _stream in ("stdout", "stderr"):
+    try:
+        getattr(sys, _stream).reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 # Route library chatter away from the report; keep our own INFO lines.
 logging.basicConfig(level=logging.WARNING, format="%(message)s")
 for _noisy in ("httpx", "httpcore", "urllib3", "sentence_transformers",
@@ -55,7 +67,8 @@ def main() -> int:
     from rag_core import answer_question_dynamic
     from retrieval import name_tokens, lexical_query_terms
     from scoring import (looks_like_advice_request, looks_like_task_request,
-                         is_time_sensitive)
+                         is_time_sensitive, is_multi_part, looks_like_computation,
+                         safety_topic)
 
     q = args.question.strip()
     if args.fresh:
@@ -67,6 +80,15 @@ def main() -> int:
     print(f"  lexical keys    : {lexical_query_terms(q)}")
     print(f"  advisory / task : {looks_like_advice_request(q)} / {looks_like_task_request(q)}")
     print(f"  time-sensitive  : {is_time_sensitive(q)}")
+    # Which CONDITIONAL prompt blocks this question switched on. Without this
+    # the blocks are invisible from the outside: a safety referral that failed
+    # to fire and one that was never meant to look identical in the answer.
+    blocks = [name for name, on in (
+        ("multi-part", is_multi_part(q)),
+        ("arithmetic", looks_like_computation(q)),
+        (f"safety:{safety_topic(q)}", bool(safety_topic(q))),
+    ) if on]
+    print(f"  prompt blocks   : {', '.join(blocks) if blocks else '(none — plain path)'}")
 
     stats: dict = {}
     t0 = time.time()

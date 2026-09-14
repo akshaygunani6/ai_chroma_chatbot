@@ -43,6 +43,9 @@ from scoring import (
     region_for,
     region_description,
     looks_like_task_request, looks_like_advice_request, has_advice_target,
+    is_cross_vendor_superlative,
+    safety_topic, is_multi_part, looks_like_computation, looks_like_smalltalk,
+    needs_source_breadth,
     clarifying_question,
     fix_query_year,
     extract_urls,
@@ -373,6 +376,16 @@ async def fetch_page_fast_async(url: str, allow_scrapingbee: bool = True,
         async with httpx.AsyncClient(timeout=timeout, headers=HEADERS, follow_redirects=True) as client:
             r = await client.get(url)
             if r.status_code == 200:
+                # A PDF is not HTML and must not be handed to clean_html, which
+                # finds no tags and returns "". Detected by magic number rather
+                # than by URL suffix or Content-Type: plenty of PDFs are served
+                # from extension-less URLs or mislabelled as octet-stream.
+                if looks_like_pdf(r.content):
+                    text = extract_pdf_text(r.content)
+                    if text and len(text) > 80:
+                        logging.info(f"[PDF] {len(text)} chars from {url}")
+                        return url, text
+                    return url, ""
                 html = r.text or ""
                 if html and len(html) > 800:
                     cleaned = clean_html(html)
@@ -603,6 +616,71 @@ def _table_to_text(table) -> str:
         if cells:
             rows.append(" | ".join(cells))
     return "\n".join(rows)
+
+
+def looks_like_pdf(data) -> bool:
+    """Does this payload start with the PDF magic number?"""
+    if isinstance(data, str):
+        data = data.encode("latin-1", errors="ignore")
+    return bool(data) and data[:5].startswith(b"%PDF")
+
+
+def extract_pdf_text(data: bytes, max_pages: int = None) -> str:
+    """
+    Readable text from a PDF, as markdown-ish blocks.
+
+    The pipeline could only ever read HTML. Measured on a 764,470-byte WHO
+    situation report: `clean_html` returned 0 characters, so the document was
+    unindexable — and the documents a company most wants answered from are
+    rarely web pages. Datasheets, regulatory filings, price lists, safety data
+    sheets and SOPs are all PDFs.
+
+    `pypdf` is pure Python and MIT, so it adds no system dependency and nothing
+    to install on a client's Windows box — which matters when the product ships
+    as one container per customer.
+
+    Never raises: a corrupt or encrypted PDF yields "" and the caller treats it
+    as an unreadable page, the same as any other fetch failure (invariant 7).
+    """
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        logging.debug("[PDF] pypdf not installed; PDFs cannot be read.")
+        return ""
+
+    import io as _io
+    limit = max_pages or getattr(config, "PDF_MAX_PAGES", 60)
+    try:
+        reader = PdfReader(_io.BytesIO(data))
+        if getattr(reader, "is_encrypted", False):
+            try:
+                reader.decrypt("")          # many PDFs are "encrypted" with no password
+            except Exception:
+                logging.info("[PDF] Encrypted and no password; skipping.")
+                return ""
+        pages = reader.pages[:limit]
+    except Exception as e:
+        logging.warning(f"[PDF] Could not open: {e}")
+        return ""
+
+    blocks: List[str] = []
+    for i, page in enumerate(pages, 1):
+        try:
+            text = page.extract_text() or ""
+        except Exception:
+            continue
+        text = re.sub(r"[ \t]+", " ", text)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        if len(text) < 30:
+            continue                        # a scanned page with no text layer
+        # Page markers give a citable location and give the splitter a natural
+        # boundary, the same job headings do for HTML.
+        blocks.append(f"## Page {i}\n{text}")
+
+    out = "\n\n".join(blocks)
+    if not out:
+        logging.info("[PDF] No text layer found — likely a scan; OCR would be needed.")
+    return out
 
 
 def looks_like_html(text: str) -> bool:
@@ -1557,7 +1635,10 @@ __all__ = [
     "parse_query_with_spacy_safe", "universal_intent_parse_llm",
     "detect_intent_dynamic", "detect_intent_full", "normalize_intent",
     "clean_attribute", "is_time_sensitive", "detect_country",
-    "looks_like_task_request", "looks_like_advice_request", "has_advice_target", "clarifying_question", "fix_query_year",
+    "looks_like_task_request", "looks_like_advice_request", "has_advice_target", "is_cross_vendor_superlative",
+    "safety_topic", "is_multi_part", "looks_like_computation", "looks_like_smalltalk",
+    "needs_source_breadth",
+    "clarifying_question", "fix_query_year",
     "region_for", "region_description",
     "looks_like_code", "strip_code", "code_technologies", "code_spans",
     "extract_urls", "asks_about_whole_site",

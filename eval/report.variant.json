@@ -1,0 +1,14 @@
+[
+  {
+    "id": "product_variant_disambiguation",
+    "question": "plan campaign for Nat C of mega we care",
+    "ok": true,
+    "failures": [],
+    "elapsed": 22.6,
+    "route": "local",
+    "intent": "task_request",
+    "sources": 8,
+    "chars": 4812,
+    "answer": "**Objective:** Launch a nationwide (\u201cNat C\u201d) health-promotion campaign for Mega We Care that reinforces its \u201cwellness-first\u201d brand, drives awareness of its nutraceutical and OTC portfolio, and support"
+  }
+]

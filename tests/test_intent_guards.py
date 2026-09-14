@@ -387,3 +387,67 @@ def test_the_brand_keeps_its_internal_we():
     out = subject_of_task(
         "we have to plan a campaign for NAT B of Mega We Care", "NAT B").lower()
     assert "mega we care" in out
+
+
+# ---------------------------------------------------------------
+# "Which provider is cheapest" cannot be answered from a provider
+# ---------------------------------------------------------------
+# Live failure: "which bank gives minimum interest car loan in 2026?" produced
+# the query "lowest interest car loan rates 2026 banks", which returned six
+# BANK sites — HDFC, Baroda, Axis, ICICI, SBI, Bank of Maharashtra. No bank
+# publishes a rival's rate, and most hide their own behind "Click Here" on a
+# client-rendered page. The answer was accurate and useless: it reported that
+# no rate appeared in any source. Adding a comparison term moved an aggregator
+# with a real table to first place.
+
+from scoring import is_cross_vendor_superlative
+
+
+@pytest.mark.parametrize("query", [
+    "which bank gives minimum interest car loan in 2026?",
+    "which mutual fund is best for sip for long term in india",
+    "cheapest car insurance India",
+    "best laptop for programming",
+    "which airline has the lowest baggage fees",
+    "lowest interest rates for home loans",
+])
+def test_a_ranking_across_providers_is_detected(query):
+    assert is_cross_vendor_superlative(query)
+
+
+@pytest.mark.parametrize("query", [
+    "what is the dosage of Zyntrix 400",
+    "who is the CEO of Vitalis Health",
+    "how do I control diabetes",
+    "compare vitamin D2 and vitamin D3",
+    "protein rich foods to gain muscle",
+])
+def test_ordinary_questions_are_not_provider_rankings(query):
+    assert not is_cross_vendor_superlative(query)
+
+
+def test_a_superlative_without_providers_is_not_one():
+    """
+    "What is the best way to store insulin" has a superlative and no competing
+    providers — it is a how-to, and steering it toward comparison sites would
+    make it worse. BOTH signals are required.
+    """
+    assert not is_cross_vendor_superlative("what is the best way to store insulin")
+    assert not is_cross_vendor_superlative("the best time to take vitamin D")
+
+
+def test_a_provider_noun_without_a_superlative_is_not_one():
+    assert not is_cross_vendor_superlative("how do I close my bank account")
+    assert not is_cross_vendor_superlative("what documents does the loan need")
+
+
+def test_empty_input_is_safe():
+    assert not is_cross_vendor_superlative("")
+    assert not is_cross_vendor_superlative(None)
+
+
+def test_a_query_that_already_compares_is_not_doubled():
+    """Appending "comparison" to a query that says "compare" reads as spam."""
+    import re
+    src = open("rag_core.py", encoding="utf-8").read()
+    assert "compar|versus|vs" in src

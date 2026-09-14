@@ -113,7 +113,23 @@ def _default_chain():
             m = m.strip()
             if m:
                 chain.append({"provider": "openrouter", "model": m})
+    # Last in the chain: a small local model is a worse answerer than any of the
+    # hosted ones, so it should only serve a live question when every metered
+    # allowance is gone — which beats "daily limit reached". Offline jobs pin it
+    # explicitly instead of relying on this position.
+    if os.getenv("LOCAL_LLM_BASE_URL", "").strip():
+        chain.append({"provider": "local",
+                      "model": os.getenv("LOCAL_LLM_MODEL", "qwen3.6:8b").strip()})
     return chain
+
+# An OpenAI-compatible endpoint on this machine — Ollama serves one at
+# http://localhost:11434/v1, llama.cpp and vLLM the same. It has NO QUOTA, which
+# is the whole point: the 200,000 token/day cap (invariant 32) is the binding
+# production constraint, and corpus-side generation (FAQ extraction, page
+# summaries) has no latency requirement, so it has no business competing with
+# live questions for a metered allowance. Opt-in: unset, nothing changes.
+LOCAL_LLM_BASE_URL = os.getenv("LOCAL_LLM_BASE_URL", "").strip()
+LOCAL_LLM_MODEL = os.getenv("LOCAL_LLM_MODEL", "qwen3.6:8b").strip()
 
 LLM_FALLBACK_CHAIN = _default_chain()
 
@@ -196,6 +212,17 @@ LEXICAL_RETRIEVAL_K = int(os.getenv("LEXICAL_RETRIEVAL_K", 20))
 # words that are genuinely everywhere, not to second-guess the ranking.
 LEXICAL_MAX_DF = float(os.getenv("LEXICAL_MAX_DF", 0.40))
 
+# How far to re-scan when the cheap probe was INCONCLUSIVE. `$contains` is a
+# raw substring filter, so a probe for "nat" fills up with "national" and
+# "international"; the word-boundary re-check then discards all of them and the
+# channel concludes the term is absent. Measured on a 2,899-chunk store: the
+# first 60 substring hits for "nat" yielded ZERO real matches while the corpus
+# held 423 — the precision channel was blind to the names it exists to find.
+# Escalation fires only when the window was FULL and nothing survived, i.e.
+# only when the cheap answer would have been wrong. Cost is bounded and small:
+# 65ms to resolve "nat" completely, against a 20-40s query.
+LEXICAL_PROBE_MAX = int(os.getenv("LEXICAL_PROBE_MAX", 2000))
+
 # Tie-break weight towards CONCRETE passages in reranking. Relevance and
 # substance are different properties: a cross-encoder rates "X can be a great
 # way to earn money while travelling" as highly relevant to a question about
@@ -205,6 +232,19 @@ LEXICAL_MAX_DF = float(os.getenv("LEXICAL_MAX_DF", 0.40))
 # already on topic; it must never promote an off-topic one over a relevant one,
 # which remains the cross-encoder's decision (invariant 25). Set 0 to disable.
 SUBSTANCE_WEIGHT = float(os.getenv("SUBSTANCE_WEIGHT", 0.12))
+
+# Freshness, applied ONLY to time-sensitive questions.
+# Every chunk has carried an `indexed_at` timestamp since the beginning and
+# nothing ever read it: for "top gaining stocks today", a passage captured
+# three weeks ago and one captured this morning scored identically. The corpus
+# had what it needed to prefer the fresher one and discarded it.
+# Deliberately conditional — for "what is the dosage of X" the older chunk is
+# just as true, and preferring recency there would be noise. `is_time_sensitive`
+# already makes exactly this distinction (invariant 20).
+FRESHNESS_WEIGHT = float(os.getenv("FRESHNESS_WEIGHT", 0.15))
+# Age at which a chunk scores half. 30 days suits a catalogue; drop it to 7 for
+# a news or markets deployment.
+FRESHNESS_HALF_LIFE_DAYS = float(os.getenv("FRESHNESS_HALF_LIFE_DAYS", 30))
 
 # Build knowledge-graph triples while indexing. One LLM call PER PAGE, so a
 # bulk run of 200 pages is 200 calls against a 200,000 token daily cap — enough
@@ -222,6 +262,11 @@ INDEX_BUILD_KG = os.getenv("INDEX_BUILD_KG", "1").lower() not in ("0", "false", 
 # because an UNCHANGED page costs one fetch and a metadata touch; only a
 # changed page pays to re-embed.
 INDEX_MAX_AGE_DAYS = int(os.getenv("INDEX_MAX_AGE_DAYS", 14))
+
+# How many pages of a PDF to read. A 400-page regulatory filing would dominate
+# the corpus and most of it answers nothing; the front matter carries the
+# product facts. Raise it for reference manuals.
+PDF_MAX_PAGES = int(os.getenv("PDF_MAX_PAGES", 60))
 
 # RRF fusion weights. Dense is weighted higher because it is the channel that
 # generalises: it answers paraphrased questions the lexical channel cannot see
@@ -331,6 +376,25 @@ CE_RELEVANCE_MIN = float(os.getenv("CE_RELEVANCE_MIN", 0.0))
 # This is invariant 36 generalised: content ABOUT the thing being asked about is
 # the evidence, even when it does not read like a direct answer.
 CE_RELEVANCE_MIN_ADVISORY = float(os.getenv("CE_RELEVANCE_MIN_ADVISORY", -3.5))
+
+# The gate on what enters the CORPUS. It matters more than any query-time
+# threshold: a page admitted here can be retrieved and cited for years, and
+# nothing downstream re-examines whether it should have been indexed at all.
+# It replaced `is_relevant_by_vector` at cosine 0.40, which invariant 25 showed
+# cannot separate the classes.
+#
+# Calibrated on the real failure. Scoring the pages that query-driven indexing
+# admitted for "psychology why women like momos" against that topic:
+#     northernhealth.ca grief blog   -11.11  -10.91  -11.22
+#     facebook.com posts             -11.40   -8.49  -11.02
+# and legitimate pages against their own topic:
+#     a DIFFERENT product's page      -3.01   -2.57   (correctly mild)
+#     the product index page          +0.62   +3.30
+# -5.0 sits in the gap: it rejects everything from -8.5 down while keeping the
+# tangential-but-related chunks that make a real page useful. Deliberately more
+# permissive than it could be — indexing nothing is a worse failure than
+# indexing loosely, and a page kept out is invisible until someone asks for it.
+CE_INDEX_RELEVANCE_MIN = float(os.getenv("CE_INDEX_RELEVANCE_MIN", -5.0))
 
 # --- Live web pipeline ---
 # Domains that rarely carry the structured facts these questions need, and that
@@ -459,6 +523,23 @@ WEB_FETCH_TOP_N = int(os.getenv("WEB_FETCH_TOP_N", 5))
 # results. Data-rich finance/market sites block bots often enough that a single
 # batch regularly returns too little to answer from.
 WEB_MIN_PAGES = int(os.getenv("WEB_MIN_PAGES", 3))
+
+# A question that RANKS ACROSS PROVIDERS needs many sources; a lookup needs one
+# good one. Measured on "which bank has the lowest car loan rate in India":
+# Google returned 10 comparison results, the pipeline opened 5, four were
+# readable — and since 4 >= WEB_MIN_PAGES the overflow wave never ran, so
+# results 6-10 went unopened. No aggregator lists every bank, so the answer
+# could only name the two banks that the two surviving pages happened to
+# carry. Breadth is the answer here, not ranking: each comparison page covers a
+# different subset of the market.
+WEB_FETCH_TOP_N_BROAD = int(os.getenv("WEB_FETCH_TOP_N_BROAD", 8))
+WEB_MIN_PAGES_BROAD = int(os.getenv("WEB_MIN_PAGES_BROAD", 5))
+# ...and reading more pages is wasted if the context then quotes two of them.
+# Relevance ranking concentrates: the top 8 chunks came from 2 of the 4 pages
+# read. This caps how much any single source can occupy, which MMR cannot
+# express — two chunks from one page can be lexically diverse and still leave
+# five other pages unread.
+BREADTH_MAX_CHUNKS_PER_SOURCE = int(os.getenv("BREADTH_MAX_CHUNKS_PER_SOURCE", 2))
 WEB_FETCH_TIMEOUT = int(os.getenv("WEB_FETCH_TIMEOUT", 25))
 WEB_MIN_PAGE_CHARS = int(os.getenv("WEB_MIN_PAGE_CHARS", 250))
 

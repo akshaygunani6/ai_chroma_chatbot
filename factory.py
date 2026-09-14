@@ -184,6 +184,13 @@ def get_llm_clients() -> dict:
                 if config.OPENAI_API_KEY:
                     from openai import OpenAI
                     clients["openai"] = OpenAI(api_key=config.OPENAI_API_KEY)
+            elif provider == "local":
+                # Ollama / llama.cpp / vLLM all expose the same surface. The
+                # api_key is required by the SDK and ignored by the server.
+                if config.LOCAL_LLM_BASE_URL:
+                    from openai import OpenAI
+                    clients["local"] = OpenAI(api_key="not-needed",
+                                              base_url=config.LOCAL_LLM_BASE_URL)
         except Exception as e:
             logging.warning(f"Could not build {provider} client: {e}")
 

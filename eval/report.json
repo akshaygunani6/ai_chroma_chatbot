@@ -4,141 +4,149 @@
     "question": "Who is the CEO of Mega We Care?",
     "ok": true,
     "failures": [],
-    "elapsed": 17.2,
+    "elapsed": 26.4,
     "route": "local",
     "intent": "attribute_lookup",
-    "sources": 8,
-    "chars": 44,
-    "answer": "The CEO of Mega We Care is Mr. Vivek Dhawan."
+    "sources": 7,
+    "chars": 40,
+    "answer": "Vivek Dhawan is the CEO of Mega We Care."
   },
   {
     "id": "momos_false_premise",
     "question": "can you tell me girl psychology why they like to eat momos?",
     "ok": true,
     "failures": [],
-    "elapsed": 36.1,
+    "elapsed": 33.4,
     "route": "general",
-    "intent": "definition",
+    "intent": "open_question",
     "sources": 0,
-    "chars": 1410,
-    "answer": "No relevant sources were found, so this is general knowledge rather than sourced information.\n\nThe question assumes a gender-specific psychological reason for liking momos, but there is no scientific "
+    "chars": 2241,
+    "answer": "*No relevant sources were found, so this is general knowledge rather than sourced information.*\n\nThere is no established \"girl psychology\" that makes women specifically drawn to momos \u2014 food preferenc"
   },
   {
     "id": "mutual_fund_ranking",
     "question": "which mutual fund is best for sip for long term in india",
-    "ok": true,
-    "failures": [],
-    "elapsed": 12.8,
-    "route": "web",
-    "intent": "recommendation",
-    "sources": 4,
-    "chars": 795,
-    "answer": "**Criterion: 3-year annualised return (higher is better)**  \n\n1. **SBI Contra Fund-Growth** \u2014 **10.79 %** 3-year return; broad equity exposure (94.3 % equity) and long track record since 9 May 2005.  "
+    "ok": false,
+    "failures": [
+      "route=local expected web",
+      "intent=open_question expected recommendation"
+    ],
+    "elapsed": 30.0,
+    "route": "local",
+    "intent": "open_question",
+    "sources": 7,
+    "chars": 2022,
+    "answer": "There is no single \"best\" mutual fund for SIP \u2014 the right choice depends on your investment horizon, risk appetite and goals. However, the sources consistently point to a few categories and specific schemes.\n\n**Top recommended funds for long-term SIP (from the sources):**\n\n- **ICICI Prudential Bluechip Fund (Direct Growth)** \u2014 cited by ICICI Bank as a top large-cap SIP pick for 2026, focusing on blue-chip companies for stability and long-term capital appreciation.\n- **ICICI Prudential Large & Mid Cap Fund** \u2014 recommended by ICICI Bank for a 5-year+ horizon, offering a balance of growth and stability.\n- **Bandhan Small Cap Fund (Direct-Growth)** \u2014 listed by Groww among the best SIP mutual funds for 2026 based on 3-year annualised returns; AUM \u20b918,173.90 crore, NAV \u20b951.7620 (as of 06 Jan 2026), expense ratio 0.42%.\n- **Invesco India Mid Cap Fund (Direct-Growth)** \u2014 also listed by Groww as a top SIP option; AUM \u20b910,006.30 crore, NAV \u20b9222.9100 (as of 06 Jan 2026), expense ratio 0.54%.\n- **Nifty 50 index funds** \u2014 recommended on Reddit for consistent long-term returns (cited at 12\u201315% over the past two years), though past performance is not guaranteed.\n\n**Key considerations from the sources:**\n\n- **Equity SIPs** may offer 10\u201315% annually over the long term, while **debt SIPs** offer around 5\u20137% (ICICI Bank).\n- For long-term goals, **large-cap, flexi-cap, or balanced advantage funds** are commonly preferred; **small-cap and mid-cap funds** suit higher risk tolerance.\n- The **15-15-15 rule** (invest 15% of income for 15 years at ~15% annual return) is one framework mentioned for wealth creation via SIP.\n- SIPs benefit from **rupee-cost averaging and compounding** over long horizons, making them suitable for 20-year goals as well.\n\n**Takeaway:** For a long-term SIP in India, the most-cited options are **ICICI Prudential Bluechip Fund** (large-cap), **ICICI Prudential Large & Mid Cap Fund**, and index funds tracking the Nifty 50 \u2014 but the \"best\" pick depends on your risk profile and time horizon."
   },
   {
     "id": "july_2026_time_bound",
     "question": "which is best mutual funds that give more return in July Month 2026 in india",
-    "ok": false,
-    "failures": [
-      "route=general expected web"
-    ],
-    "elapsed": 38.8,
-    "route": "general",
-    "intent": "recommendation",
-    "sources": 0,
-    "chars": 1678,
-    "answer": "No relevant sources were found, so this is general knowledge rather than sourced information.\n\nThe question asks for \u201cthe best mutual funds that give more return in July 2026 in India.\u201d Specific perfo"
+    "ok": true,
+    "failures": [],
+    "elapsed": 29.2,
+    "route": "web",
+    "intent": "open_question",
+    "sources": 4,
+    "chars": 634,
+    "answer": "**The language models are temporarily unavailable** because an account limit was reached. Please try again shortly.\n\n> **Not verified against the sources:** `language`, `models`, `temporarily`, `unava"
   },
   {
     "id": "vitamin_comparison",
     "question": "Compare vitamin D2 and vitamin D3",
-    "ok": true,
-    "failures": [],
-    "elapsed": 44.3,
+    "ok": false,
+    "failures": [
+      "intent=attribute_lookup expected comparison",
+      "none of ['|', 'D3', 'D2'] present",
+      "answer is 102 chars, expected >= 300"
+    ],
+    "elapsed": 20.0,
     "route": "local",
-    "intent": "comparison",
-    "sources": 4,
-    "chars": 1082,
-    "answer": "**Vitamin D3 is more effective than vitamin D2 at raising serum 25-hydroxyvitamin D.**  \n\n| Dimension | Vitamin D2 | Vitamin D3 |\n|-----------|------------|------------|\n| Efficacy in raising serum 25"
+    "intent": "attribute_lookup",
+    "sources": 5,
+    "chars": 102,
+    "answer": "I retrieved relevant pages but could not turn them into an answer. Please try rephrasing the question."
   },
   {
     "id": "protein_ranking_order",
     "question": "protein rich foods to gain weight and muscle",
-    "ok": true,
-    "failures": [],
-    "elapsed": 37.9,
-    "route": "web",
-    "intent": "recommendation",
-    "sources": 2,
-    "chars": 1024,
-    "answer": "**Protein per typical serving (highest to lowest)**  \n\n1. **Steak** \u2013 **24 g** protein per 3 oz (85 g) serving; also provides ~2.5 g leucine and dietary creatine.  \n2. **Edamame** \u2013 **18 g** protein p"
+    "ok": false,
+    "failures": [
+      "intent=open_question expected recommendation",
+      "answer is 102 chars, expected >= 300"
+    ],
+    "elapsed": 27.5,
+    "route": "local",
+    "intent": "open_question",
+    "sources": 7,
+    "chars": 102,
+    "answer": "I retrieved relevant pages but could not turn them into an answer. Please try rephrasing the question."
   },
   {
     "id": "unrelated_general_knowledge",
     "question": "what is the capital of Mongolia",
     "ok": true,
     "failures": [],
-    "elapsed": 36.8,
+    "elapsed": 16.4,
     "route": "local",
-    "intent": "definition",
-    "sources": 4,
-    "chars": 668,
-    "answer": "Ulaanbaatar is the capital city of Mongolia.  \n\n- Serves as the political, economic, and cultural center of the country.  \n- Hosts the nation\u2019s government institutions, major businesses, and universit"
+    "intent": "open_question",
+    "sources": 8,
+    "chars": 43,
+    "answer": "The capital of Mongolia is **Ulaanbaatar**."
   },
   {
     "id": "definition_shape",
     "question": "what is a systematic investment plan",
     "ok": true,
     "failures": [],
-    "elapsed": 32.6,
+    "elapsed": 22.7,
     "route": "local",
     "intent": "definition",
-    "sources": 8,
-    "chars": 890,
-    "answer": "A Systematic Investment Plan (SIP) is a method of investing a fixed amount in a mutual fund at regular intervals rather than making a single lump-sum investment.\n\n- **How it works:** You choose a mutu"
+    "sources": 7,
+    "chars": 1028,
+    "answer": "A Systematic Investment Plan (SIP) is a method of investing a fixed amount in a mutual fund at regular intervals (weekly, monthly, quarterly, or annually) rather than putting in a lump sum all at once"
   },
   {
     "id": "task_request_campaign",
     "question": "can you help me to create a online digital campaign for NAT B product for megawecare",
     "ok": true,
     "failures": [],
-    "elapsed": 34.8,
-    "route": "local",
+    "elapsed": 33.0,
+    "route": "web",
     "intent": "task_request",
     "sources": 4,
-    "chars": 4578,
-    "answer": "**NAT B is not identified anywhere in the context provided.** I cannot confirm what it is, what it contains, what it treats, or who it is for. The single question I need answered: **What is NAT B's ac"
+    "chars": 7347,
+    "answer": "*Note: this brand also has **Nat B Fizzy - BiO-LiFE**, **Th\u1ef1c ph\u1ea9m b\u1ea3o v\u1ec7 s\u1ee9c kh\u1ecfe NAT B - Megawecare**. The answer below is about **NAT B product** \u2014 tell me if you meant one of the others.*\n\n**Objec"
   },
   {
     "id": "site_mode_named_url",
     "question": "what can we do to engage users on our website https://www.megawecare.com",
     "ok": true,
     "failures": [],
-    "elapsed": 47.6,
+    "elapsed": 29.9,
     "route": "site",
     "intent": "advice_request",
     "sources": 4,
-    "chars": 5205,
-    "answer": "*Reading megawecare.com directly.*\n\nThe site today presents a broad set of value propositions (market access, plant-based living, chronic disease prevention, digital empowerment), a handful of listicl"
+    "chars": 3364,
+    "answer": "*Reading megawecare.com directly.*\n\n**What the page does today:** megawecare.com presents a broad catalog of health and wellness products (Vitamins, Probiotics, Herbal Meds, Medical Nutrition, etc.), "
   },
   {
     "id": "product_campaign_grounded",
     "question": "can you see Gofen 400 of mega we care and help to plan the online digital marketing campaign for that product",
     "ok": true,
     "failures": [],
-    "elapsed": 65.0,
-    "route": "local",
+    "elapsed": 30.2,
+    "route": "web",
     "intent": "task_request",
-    "sources": 6,
-    "chars": 3061,
-    "answer": "**Objective** \u2013 Drive awareness and online sales of **GOFEN 400** (ibuprofen 400 mg) in Myanmar, Vietnam and Cambodia, targeting adults and adolescents \u2265 12 years for fever, mild-to-moderate pain and "
+    "sources": 5,
+    "chars": 7435,
+    "answer": "# Digital Marketing Campaign Plan \u2014 GOFEN 400 (Mega We Care)\n\n**Objective:** Drive online awareness and conversion for GOFEN 400 among Indian consumers aged 18\u201345 experiencing minor aches, pains, and "
   },
   {
     "id": "snippet_shortcut_simple_fact",
     "question": "who is the CEO of Infosys",
     "ok": true,
     "failures": [],
-    "elapsed": 9.9,
+    "elapsed": 2.2,
     "route": "knowledge-graph",
     "intent": "attribute_lookup",
     "sources": 1,
@@ -150,62 +158,66 @@
     "question": "plan campaign for Nat C of mega we care",
     "ok": true,
     "failures": [],
-    "elapsed": 76.9,
+    "elapsed": 25.1,
     "route": "local",
     "intent": "task_request",
-    "sources": 7,
-    "chars": 2792,
-    "answer": "**Objective** \u2013 Drive awareness and trial of Nat C, a new plant-based health supplement, among health-conscious adults (25-45 yrs) in Myanmar, Vietnam and Cambodia, achieving a 12 % lift in website vi"
+    "sources": 8,
+    "chars": 3551,
+    "answer": "**Objective:** Plan a campaign for Nat C (a Mega We Care wellness offering) targeting health-conscious consumers seeking preventive and reversible wellness solutions, grounded in Mega We Care's \"Good "
   },
   {
     "id": "advisory_page_improvements",
     "question": "what UI / UX principles or any feature or functionality we can add on this page https://www.megawecare.com/products/liver-care/livolin-forte we can do so that user can engage with us and give first party data\n",
     "ok": true,
     "failures": [],
-    "elapsed": 6.5,
+    "elapsed": 7.5,
     "route": "site",
     "intent": "advice_request",
     "sources": 1,
-    "chars": 2891,
-    "answer": "*Reading megawecare.com directly.*\n\n**The page currently lists dosage instructions, target groups, ingredient details, and a brief benefits summary for Livolin Forte.**  \n\n**Bolded Recommendations**\n\n"
+    "chars": 3285,
+    "answer": "*Reading megawecare.com directly.*\n\nThe Livolin Forte product page today is a static informational page with product details, ingredient lists, usage instructions, a short FAQ, and an \"Ask our experts"
   },
   {
     "id": "negative_premise_search_query",
     "question": "why there are no job calls in year 2026?",
     "ok": false,
     "failures": [
-      "route=general expected web",
-      "0 sources, expected >= 2"
+      "cited https://horizoneuropencpportal.eu/sites/default/fi but no sources were recorded"
     ],
-    "elapsed": 33.8,
+    "elapsed": 53.6,
     "route": "general",
-    "intent": "news_query",
+    "intent": "open_question",
     "sources": 0,
-    "chars": 671,
-    "answer": "No relevant sources were found, so this is general knowledge rather than sourced information.  \n**Answer:**  \nThe premise that there are no job calls in 2026 is not supported by any reliable evidence."
+    "chars": 1449,
+    "answer": "The premise that there are no job calls in 2026 is not supported by the context \u2014 multiple opportunities are explicitly dated for 2026.\n\n**Job calls and recruitment notifications active in 2026 include:**\n\n- **Horizon Europe Postdoctoral Fellowship Call 2026**, published 1 June 2026, with rules on resubmission and non-academic placement  ([horizoneuropencpportal.eu](https://horizoneuropencpportal.eu/sites/default/files/2026-06/radiance_handbook_postdoctoral_fellowships_2026.pdf))\n- **IBPS CRP-PO-XVI Notification**, dated 1 July 2026, valid for the financial year 2026-2027  ([ibps.in](https://www.ibps.in/wp-content/uploads/Detailed-Notification_CRP-PO-XVI_Final_V1_30.06.2026.pdf))\n- **UNDP Digital, AI and Innovation Internship: Global Call for 2026**, posted 31 March 2026 with applications accepted on a rolling basis until 30 September 2026  ([estm.fa.em2.oraclecloud.com](https://estm.fa.em2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/33001))\n- **Indian Navy recruitment** through UPSC-conducted exams (NDA/NA and CDSE) with written tests and SSB interviews scheduled across 2026  ([joinindiannavy.gov.in](https://www.joinindiannavy.gov.in/en/page/selection-procedure.html))\n\nThe question's assumption that no job calls exist in 2026 is not established. In fact, the context shows at least four distinct recruitment or fellowship calls active for 2026 across European research, Indian banking, UNDP, and the Indian Navy."
   },
   {
     "id": "broad_howto_must_synthesise",
     "question": "how to make money while travelling?",
-    "ok": true,
-    "failures": [],
-    "elapsed": 69.8,
+    "ok": false,
+    "failures": [
+      "none of ['$', 'per hour', 'per word', 'per month', 'hour'] present",
+      "answer is 231 chars, expected >= 500"
+    ],
+    "elapsed": 56.2,
     "route": "local",
     "intent": "how_to",
-    "sources": 6,
-    "chars": 1701,
-    "answer": "**Start with the most reliable and scalable option: online work.**  \n1. **Secure a remote job** \u2013 search platforms that list hourly or project-based gigs (e.g., digital marketing, content writing, web"
+    "sources": 5,
+    "chars": 231,
+    "answer": "**Every available model has used up its daily allowance.**\n\nPreviously asked questions still answer instantly from the cache. To add capacity: set `OPENROUTER_API_KEY` to bring more models into the pool, or upgrade the Groq plan at"
   },
   {
     "id": "generic_topic_no_false_siblings",
     "question": "UI design principles in 2026?",
-    "ok": true,
-    "failures": [],
-    "elapsed": 10.8,
-    "route": "web",
-    "intent": "definition",
+    "ok": false,
+    "failures": [
+      "answer is 238 chars, expected >= 300"
+    ],
+    "elapsed": 0.6,
+    "route": "knowledge-graph",
+    "intent": "attribute_lookup",
     "sources": 1,
-    "chars": 1890,
-    "answer": "**UI design principles in 2026**  \nUI design in 2026 is driven by AI, turning static, assumption-based interfaces into adaptive, personalized experiences that learn from every user interaction in real"
+    "chars": 238,
+    "answer": "According to the knowledge graph, the 'design' of 'UI' is 'Apple platforms' (relation: 'guides design across').\n\n(This is derived from structured data, primarily sourced from: https://developer.apple.com/design/human-interface-guidelines)"
   }
 ]

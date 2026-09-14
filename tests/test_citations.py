@@ -296,3 +296,24 @@ def test_ordinary_prose_is_not_mangled_by_bare_url_stripping():
 def test_a_filename_is_not_treated_as_a_domain():
     out = run(["Edit next.config.js and app.py to fix it"], allowed=REAL)
     assert "next.config.js" in out and "app.py" in out
+
+
+# --- An answer that disowns its sources must not then list them ------------
+
+def test_disclaiming_sources_clears_the_sources_block_too():
+    """
+    `_disclaims_its_sources` cleared `stats["sources"]` but not the local list
+    the "**Sources:**" block is built from. Observed live: an answer ending
+    "...is not established by the provided sources" followed by five URLs,
+    while the provenance badge said 0 sources. One screen, two contradictory
+    claims — and the reader is invited to go and trust five pages the answer
+    has just disowned.
+    """
+    src = open("rag_core.py", encoding="utf-8").read()
+    marker = 'logging.info("Answer disclaims its sources; clearing provenance.")'
+    assert marker in src
+    after = src[src.index(marker):src.index(marker) + 700]
+    assert "sources = []" in after, (
+        "clearing stats alone leaves _sources_block printing the disowned URLs")
+    # And the block must still be guarded on that same list.
+    assert "if not is_local and sources:" in src

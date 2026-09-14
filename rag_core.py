@@ -44,7 +44,9 @@ from factory import (
 from utils import (
     embed_query_text, embed_texts, cosine_sim, _lexical_score,
     detect_intent_full, google_search_sync, web_search, detect_country,
-    region_for, region_description,
+    region_for, region_description, is_time_sensitive, is_cross_vendor_superlative,
+    safety_topic, is_multi_part, looks_like_computation, looks_like_smalltalk,
+    needs_source_breadth,
     fetch_pages_parallel, distance_to_similarity,
     extract_urls, asks_about_whole_site, discover_site_urls, subject_of_task,
     looks_like_code, strip_code, code_technologies,
@@ -61,6 +63,8 @@ from grounding import check_grounding, grounding_note
 from retrieval import (BM25, reciprocal_rank_fusion, lexical_query_terms,
                        resolve_followup, strip_header, contextualize,
                        contains_term, casing_variants, substance_score,
+                       spread_across_sources, tokenize,
+                       freshness_score,
                        name_tokens)
 from knowledge_graph import build_kg_context_for_query
 import feedback
@@ -169,6 +173,18 @@ def _context_char_budget(max_tokens: int, overhead_tokens: int = 400) -> int:
     prompt_tokens = allowance - max_tokens - overhead_tokens
     chars = int(max(prompt_tokens, 0) * config.CHARS_PER_TOKEN)
     return max(2000, min(config.MAX_CONTEXT_CHARS, chars))
+
+
+# Everything in the request that is neither the system prompt nor the context:
+# the user-prompt wrapper, the question itself, and the chat formatting the
+# provider adds. Small and bounded, but it must not be zero — the whole point
+# of measuring the system prompt is to stop guessing.
+_PROMPT_FIXED_OVERHEAD_TOKENS = 200
+
+
+def _prompt_overhead(system_prompt: str) -> int:
+    """Tokens this request spends before a single character of context."""
+    return int(len(system_prompt or "") / config.CHARS_PER_TOKEN) + _PROMPT_FIXED_OVERHEAD_TOKENS
 
 
 def _chunk_pages(pages: List[Tuple[str, str]]) -> List[Document]:
@@ -378,6 +394,25 @@ def combined_rerank(query: str, q_emb: np.ndarray, docs: List[Document],
     if config.SUBSTANCE_WEIGHT > 0:
         subs = np.array([substance_score(t) for t in texts], dtype=float)
         final = final + config.SUBSTANCE_WEIGHT * subs
+
+    # Prefer FRESH chunks, but only when the question is time-bound.
+    #
+    # Every chunk has carried an `indexed_at` timestamp since the beginning and
+    # nothing ever read it: for "top gaining stocks today", a passage captured
+    # three weeks ago and one captured this morning scored identically. The
+    # corpus held exactly what was needed to prefer the fresher one.
+    #
+    # Conditional on purpose. For "what is the dosage of X" the older chunk is
+    # just as true, and preferring recency there is pure noise — `is_time_sensitive`
+    # already draws precisely this line (invariant 20).
+    if config.FRESHNESS_WEIGHT > 0 and is_time_sensitive(query):
+        ages = np.array([
+            freshness_score((d.metadata or {}).get("indexed_at"),
+                            half_life_days=config.FRESHNESS_HALF_LIFE_DAYS)
+            for d in docs], dtype=float)
+        final = final + config.FRESHNESS_WEIGHT * ages
+        logging.debug(f"[RERANK] Freshness applied (time-sensitive query); "
+                      f"newest={ages.max():.2f} oldest={ages.min():.2f}")
 
     return [docs[i] for i in np.argsort(final)[::-1]]
 
@@ -943,7 +978,14 @@ def _answer_from_general_knowledge(query: str, intent_type: str) -> Generator[st
         # user in India.
         {"role": "system", "content": prompts.general_knowledge_prompt(
             query, datetime.now().strftime("%B %d, %Y"), intent_type,
-            region=region_description(region_for(query, config.USER_COUNTRY)))},
+            region=region_description(region_for(query, config.USER_COUNTRY)),
+            # Safety matters MORE here than on the sourced path, for the same
+            # reason region does: there is no evidence to temper the answer,
+            # so the prompt is the only thing between the reader and a
+            # confident, unsourced reply to a question that carries real risk.
+            safety=safety_topic(query),
+            multi_part=is_multi_part(query),
+            computation=looks_like_computation(query))},
         {"role": "user", "content": query},
     ]
     produced = False
@@ -1007,10 +1049,38 @@ def _synthesize(query: str, context: List[Document], intent_type: str = "open_qu
         return
 
     max_tokens = min(prompts.max_tokens_for(intent_type), config.LLM_MAX_TOKENS_DETAILED)
-    budget = _context_char_budget(max_tokens)
+
+    # Which market this answer is for. Derived here from the question plus the
+    # deployment's own market rather than plumbed through every call site —
+    # same approach as name_tokens above. A country NAMED in the question wins;
+    # otherwise USER_COUNTRY applies, because most questions name no country
+    # and without it the model defaults to a US/UK reading. The conditional
+    # blocks alongside it are derived the same way; see
+    # `prompts.answer_system_prompt` for why they are not always on.
+    prompt_kwargs = dict(
+        intent_type=intent_type,
+        today=datetime.now().strftime("%B %d, %Y"),
+        is_local=is_local,
+        has_sources=bool(context),
+        realtime=realtime,
+        region=region_description(region_for(query, config.USER_COUNTRY)),
+        has_context=bool(context),
+        safety=safety_topic(query),
+        multi_part=is_multi_part(query),
+        computation=looks_like_computation(query),
+    )
+    # Size the context against the ACTUAL system prompt. `overhead_tokens`
+    # defaulted to 400 while the assembled prompt has always been 1,200-1,800
+    # and reaches ~2,700 with every conditional block on — so the budget
+    # over-stated the room left for evidence by 800-2,300 tokens on EVERY
+    # request, which is precisely the `prompt_tokens + max_tokens` overrun that
+    # invariant 8 describes and Groq answers with HTTP 413.
+    system = prompts.answer_system_prompt(**prompt_kwargs)
+    budget = _context_char_budget(max_tokens, overhead_tokens=_prompt_overhead(system))
     context_block, sources = _build_context_block(context, budget=budget)
     logging.info(f"Context: {len(context_block)} chars (budget {budget}), "
-                 f"{len(sources)} sources, intent={intent_type}, max_tokens={max_tokens}")
+                 f"{len(sources)} sources, intent={intent_type}, max_tokens={max_tokens}, "
+                 f"system={_prompt_overhead(system)} tok")
     # The exact text the answer was written from. Diagnosing a wrong answer
     # without this is guesswork: good sources plus a bad answer is a prompt
     # problem, bad sources plus a bad answer is a retrieval problem, and the
@@ -1021,19 +1091,12 @@ def _synthesize(query: str, context: List[Document], intent_type: str = "open_qu
         yield "I could not find information to answer this question."
         return
 
-    # Which market this answer is for. Derived here from the question plus the
-    # deployment's own market rather than plumbed through every call site —
-    # same approach as name_tokens above. A country NAMED in the question wins;
-    # otherwise USER_COUNTRY applies, because most questions name no country
-    # and without it the model defaults to a US/UK reading.
-    system = prompts.answer_system_prompt(
-        intent_type=intent_type,
-        today=datetime.now().strftime("%B %d, %Y"),
-        is_local=is_local,
-        has_sources=bool(sources),
-        realtime=realtime,
-        region=region_description(region_for(query, config.USER_COUNTRY)),
-    )
+    # Rebuild only if rendering changed whether there is anything to cite. The
+    # two versions differ by the citation block alone, which sits well inside
+    # the margin `_prompt_overhead` already carries, so the budget above stands.
+    if bool(sources) != prompt_kwargs["has_sources"]:
+        prompt_kwargs["has_sources"] = bool(sources)
+        system = prompts.answer_system_prompt(**prompt_kwargs)
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": prompts.answer_user_prompt(query, context_block)},
@@ -1105,11 +1168,20 @@ def _synthesize(query: str, context: List[Document], intent_type: str = "open_qu
         # provenance (invariant 26). The premise correction itself is correct
         # and stays — what is wrong is the eight irrelevant URLs attached to it,
         # which invite the reader to go and trust them.
-        if stats is not None and _disclaims_its_sources("".join(written)):
+        if _disclaims_its_sources("".join(written)):
             logging.info("Answer disclaims its sources; clearing provenance.")
-            stats["sources"] = []
-            stats["pages_read"] = 0
-            stats["route"] = "general"
+            # Clearing the STATS alone left the answer still printing its
+            # "**Sources:**" block below, because that reads the local list.
+            # Observed: an answer ending "...is not established by the provided
+            # sources" followed by five URLs, while the UI badge said 0
+            # sources. Contradicting itself in one screen is worse than either
+            # behaviour alone — and the reader is invited to go and trust five
+            # pages the answer has just disowned.
+            sources = []
+            if stats is not None:
+                stats["sources"] = []
+                stats["pages_read"] = 0
+                stats["route"] = "general"
 
         if config.GROUNDING_CHECK_ENABLED:
             try:
@@ -1281,6 +1353,74 @@ _ATTR_SEARCH_TERMS = (
 )
 
 
+# The indexer's backlog is append-only and nothing ever deduplicated it.
+# Observed in the live file: 14 lines holding two verbatim duplicate pairs, so
+# the indexer spent a full search-and-fetch cycle re-indexing pages it already
+# had — and `_indexed_urls` is process-local (known issue 1), so a restart
+# between the two made it worse.
+_QUEUE_MAX_LINES = 500
+
+
+def _queue_key(line: str) -> str:
+    """Normalized form used to decide whether two queue entries are the same."""
+    return " ".join((line or "").lower().split())
+
+
+def _enqueue_for_indexing(topic: str) -> bool:
+    """
+    Append a search TOPIC to the indexer's backlog, at most once.
+
+    Two things are deliberate. It enqueues the built SEARCH QUERY rather than
+    the user's raw question: the queue held entries like "can you help me to
+    create a online digital campaign for NAT B product for megawecare", and
+    indexing a TASK searches the task — which invariant 38 measured returning
+    LinkedIn profiles and marketing blogs instead of the product page. And it
+    is capped, because an append-only file that every web-routed question
+    writes to grows without bound and the indexer only ever drains the head.
+    """
+    topic = (topic or "").strip()
+    if not topic:
+        return False
+    # A topic too thin to search is worse than no topic: the indexer spends a
+    # full search-and-fetch cycle on it and back-fills the corpus with
+    # whatever generic pages matched. Observed from the live queue — "online
+    # digital marketing campaign strategy for health and wellness products"
+    # reduces to "health wellness" once the task wording is stripped, which
+    # names nothing and would pull in the entire wellness-blog internet.
+    # Length alone cannot judge this: "NAT B megawecare" is two tokens and an
+    # excellent topic, "health wellness" is two tokens and would pull in the
+    # entire wellness-blog internet. What separates them is whether the topic
+    # NAMES something — structurally detected, no vocabulary (invariant 51).
+    if len(tokenize(topic)) < 3 and not name_tokens(topic):
+        logging.debug(f"[Queue] Too generic to index, skipping: {topic!r}")
+        return False
+    try:
+        try:
+            with open(config.INDEXING_QUEUE_FILE, "r", encoding="utf-8") as f:
+                lines = [ln.rstrip("\n") for ln in f]
+        except FileNotFoundError:
+            lines = []
+
+        key = _queue_key(topic)
+        if any(_queue_key(ln) == key for ln in lines):
+            logging.debug(f"[Queue] Already queued, skipping: {topic!r}")
+            return False
+
+        lines.append(topic)
+        if len(lines) > _QUEUE_MAX_LINES:
+            # Drop from the FRONT: the head is what the indexer drains next, so
+            # trimming the tail would discard the newest topics and leave a
+            # backlog that never reaches them.
+            lines = lines[-_QUEUE_MAX_LINES:]
+        with open(config.INDEXING_QUEUE_FILE, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        logging.info(f"[Queue] Queued for indexing: {topic!r}")
+        return True
+    except Exception as e:
+        logging.debug(f"Failed to enqueue for indexing: {e}")
+        return False
+
+
 def _build_search_query(query: str, intent: dict) -> str:
     entity = intent.get("entity")
     attribute = intent.get("attribute")
@@ -1306,7 +1446,21 @@ def _build_search_query(query: str, intent: dict) -> str:
 
     candidate = intent.get("search_query")
     if isinstance(candidate, str) and candidate.strip():
-        return candidate.strip()
+        candidate = candidate.strip()
+        # "Which bank is cheapest" cannot be answered from a BANK's pages, and
+        # a bank's pages are exactly what the search returns. Measured on
+        # "which bank gives minimum interest car loan in 2026": six vendor
+        # sites, none publishing a rival's rate and most hiding their own
+        # behind "Click Here" on a client-rendered page. The answer was
+        # accurate and useless — it reported that no rate appeared anywhere.
+        # Adding a comparison term moved an aggregator with a real table to
+        # first place. A comparison is a different KIND of document from a
+        # product page, and only one of them can rank anything.
+        if (is_cross_vendor_superlative(query)
+                and not re.search(r"\b(?:compar|versus|vs\b|rank)", candidate, re.I)):
+            candidate = f"{candidate} comparison"
+            logging.info(f"[WEB] Cross-vendor superlative -> {candidate!r}")
+        return candidate
     return query
 
 
@@ -1357,9 +1511,19 @@ def _read_batch(batch: List[Dict]) -> List[Tuple[str, str]]:
     return good
 
 
-def _fetch_and_chunk(results: List[Dict]) -> Tuple[List[Document], List[Dict]]:
+def _fetch_and_chunk(results: List[Dict], broad: bool = False
+                     ) -> Tuple[List[Document], List[Dict]]:
     """
     Read the top-ranked result pages and split them into chunks.
+
+    `broad` raises both the batch size and the bar for "enough pages", for
+    questions that RANK ACROSS PROVIDERS. Measured on "which bank has the
+    lowest car loan interest rate in India": Google returned 10 comparison
+    results, this opened 5, four were readable — and because 4 >= the ordinary
+    `WEB_MIN_PAGES` of 3, the overflow wave below never ran and results 6-10
+    were never opened. No aggregator lists every bank, so the answer named the
+    two banks the surviving pages happened to carry and stopped. For a ranking
+    question the second wave is not a rescue, it is the point.
 
     If the first batch yields too few readable pages, a SECOND wave fetches the
     next block of search results rather than answering from whatever scraps
@@ -1373,12 +1537,18 @@ def _fetch_and_chunk(results: List[Dict]) -> Tuple[List[Document], List[Dict]]:
     Returns (chunks, results_that_failed_to_fetch). Failed URLs fall back to
     their Google snippet so no result is lost entirely.
     """
-    first = results[:config.WEB_FETCH_TOP_N]
+    top_n = config.WEB_FETCH_TOP_N_BROAD if broad else config.WEB_FETCH_TOP_N
+    min_pages = config.WEB_MIN_PAGES_BROAD if broad else config.WEB_MIN_PAGES
+    if broad:
+        logging.info(f"[WEB] Ranking question: reading up to {top_n} pages "
+                     f"(want {min_pages}+) instead of {config.WEB_FETCH_TOP_N}.")
+
+    first = results[:top_n]
     pages = _read_batch(first)
     attempted = list(first)
 
-    if len(pages) < config.WEB_MIN_PAGES and len(results) > config.WEB_FETCH_TOP_N:
-        overflow = results[config.WEB_FETCH_TOP_N:config.WEB_FETCH_TOP_N + config.WEB_FETCH_TOP_N]
+    if len(pages) < min_pages and len(results) > top_n:
+        overflow = results[top_n:top_n + top_n]
         if overflow:
             logging.info(f"[WEB] Only {len(pages)} readable page(s); trying "
                          f"{len(overflow)} more search result(s).")
@@ -1604,7 +1774,8 @@ def web_answer(query: str, intent: dict, q_emb: np.ndarray,
     if not ranked:
         ranked = raw_results[:config.WEB_FETCH_TOP_N]
 
-    chunks, failed = _fetch_and_chunk(ranked)
+    broad = needs_source_breadth(query, intent.get("intent_type"))
+    chunks, failed = _fetch_and_chunk(ranked, broad=broad)
     if stats is not None:
         stats["pages_read"] = len({(d.metadata or {}).get("source") for d in chunks})
 
@@ -1638,6 +1809,26 @@ def web_answer(query: str, intent: dict, q_emb: np.ndarray,
                 logging.info(f"[WEB] MMR selected {len(diverse)} diverse chunks from "
                              f"{len(pool)} (of {len(ranked_chunks)} ranked).")
                 ranked_chunks = diverse
+        # Reading more pages is wasted if the context then quotes two of them.
+        # Measured on the car-loan question: four comparison pages were read and
+        # the top eight chunks came from TWO, so the answer could only name the
+        # banks those two listed. MMR cannot express this — two chunks from one
+        # page can be lexically diverse and still leave five pages unread. Runs
+        # AFTER MMR so it reorders a set that is already near-duplicate-free.
+        if broad and ranked_chunks:
+            spread = spread_across_sources(
+                ranked_chunks,
+                [(d.metadata or {}).get("source", "") for d in ranked_chunks],
+                k=config.MAX_CONTEXT_CHUNKS,
+                max_per_key=config.BREADTH_MAX_CHUNKS_PER_SOURCE)
+            if spread:
+                before = len({(d.metadata or {}).get("source")
+                              for d in ranked_chunks[:config.MAX_CONTEXT_CHUNKS]})
+                after = len({(d.metadata or {}).get("source")
+                             for d in spread[:config.MAX_CONTEXT_CHUNKS]})
+                logging.info(f"[WEB] Source spread: {before} -> {after} distinct "
+                             f"source(s) in the context.")
+                ranked_chunks = spread
     except Exception as e:
         logging.warning(f"Chunk rerank failed: {e}")
         ranked_chunks = chunks
@@ -1709,32 +1900,49 @@ def _lexical_candidates(terms: List[str], limit: int) -> List[Document]:
     # frequency estimate, and it is only informative while under the cap.
     probe = max(limit * 3, 60)
 
-    pools: Dict[str, List[Tuple[str, dict]]] = {}
-    for term in terms:
-        # `$contains` matches bytes and does not fold case, so a lowercased
-        # query token never matches the capitalised text it is looking for.
-        # Ask about every plausible spelling in one filter.
+    def _scan(term: str, cap: int) -> Tuple[List[Tuple[str, dict]], bool]:
+        """
+        Word-boundary matches for `term`, plus whether the window filled up.
+
+        `$contains` matches bytes and does not fold case, so a lowercased query
+        token never matches the capitalised text it is looking for. Ask about
+        every plausible spelling in one filter.
+        """
         variants = casing_variants(term)
         where = ({"$contains": variants[0]} if len(variants) == 1
                  else {"$or": [{"$contains": v} for v in variants]})
-        try:
-            got = collection.get(
-                where_document=where,
-                include=["documents", "metadatas"],
-                limit=probe,
-            )
-        except Exception as e:
-            logging.debug(f"[HYBRID] $contains failed for {term!r}: {e}")
-            continue
+        got = collection.get(where_document=where,
+                             include=["documents", "metadatas"], limit=cap)
+        docs = got.get("documents") or []
+        metas = got.get("metadatas") or []
         # `$contains` is a raw SUBSTRING filter, so it matched "nat" inside
         # "natural" and "liver" inside "delivers". Re-check on a word boundary
         # before anything is allowed into the pool.
-        pools[term] = [
-            (text, meta or {})
-            for text, meta in zip(got.get("documents") or [],
-                                  got.get("metadatas") or [])
-            if text and contains_term(text, term)
-        ]
+        kept = [(text, meta or {}) for text, meta in zip(docs, metas)
+                if text and contains_term(text, term)]
+        return kept, len(docs) >= cap
+
+    pools: Dict[str, List[Tuple[str, dict]]] = {}
+    capped: Dict[str, bool] = {}
+    for term in terms:
+        try:
+            hits, hit_cap = _scan(term, probe)
+            # A FULL window means the count is unmeasured, and both decisions
+            # below depend on the count: whether the term is absent, and
+            # whether it is too common to be a key. Re-scan wide enough to
+            # settle it. Measured: the first 60 substring hits for "nat" were
+            # all "national"/"international", so the channel called it absent
+            # while 423 chunks carried the real word; and "nat b" — a product
+            # name — was called corpus-wide on 60 hits out of 2,899 chunks.
+            if hit_cap and config.LEXICAL_PROBE_MAX > probe:
+                hits, hit_cap = _scan(term, config.LEXICAL_PROBE_MAX)
+                logging.info(f"[HYBRID] {term!r} unmeasured at {probe}; "
+                             f"re-scanned to {config.LEXICAL_PROBE_MAX} -> {len(hits)} hits")
+            pools[term] = hits
+            capped[term] = hit_cap
+        except Exception as e:
+            logging.debug(f"[HYBRID] $contains failed for {term!r}: {e}")
+            continue
 
     # A term with no hits at all means the thing the user named is simply not
     # in this corpus, and the lexical channel must then return NOTHING rather
@@ -1761,10 +1969,13 @@ def _lexical_candidates(terms: List[str], limit: int) -> List[Document]:
     except Exception:
         total = 0
 
-    # Hitting the probe cap means df is at least `probe` and unmeasured; either
-    # way the term is too widespread to be worth requiring.
+    # Still capped after the wide re-scan means df is genuinely unmeasured, and
+    # a term with that many hits is too widespread to be worth requiring. Note
+    # this must test the CAP, not a raw count: comparing the hit count against
+    # the probe size called any term with 60 matches corpus-wide, which on a
+    # 2,899-chunk store is 2% — it discarded product names as filler.
     common = {t for t, docs in pools.items()
-              if len(docs) >= probe
+              if capped.get(t)
               or (total and len(docs) / total > config.LEXICAL_MAX_DF)}
 
     discriminating = {t: d for t, d in pools.items() if t not in common}
@@ -1942,6 +2153,23 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
         logging.info(f"[FOLLOW-UP] Resolved to: {resolved!r}")
         s["resolved_query"] = resolved
         query = resolved
+
+    # --- Messages that need no retrieval ---------------------------------
+    # "hi" is not a research question, and routing it like one costs an intent
+    # call, a web search for the word "hi", several page fetches and a
+    # synthesis — 5-9k tokens of a 200,000/day cap (invariant 32), to answer a
+    # greeting from whatever the web says. Checked AFTER follow-up resolution
+    # so a resolved question is never mistaken for smalltalk, and before the
+    # cache because the reply is free either way.
+    chat = looks_like_smalltalk(query)
+    if chat:
+        reply = prompts.smalltalk_answer(chat)
+        if reply:
+            logging.info(f"[SMALLTALK] {chat}; answered without retrieval.")
+            s.update({"route": "smalltalk", "intent": "open_question",
+                      "elapsed": time.time() - t_start})
+            yield reply
+            return
 
     cached = cache_get_answer(query)
     if cached:
@@ -2132,13 +2360,9 @@ def answer_question_dynamic(query: str, convo_history: Optional[List[str]] = Non
         """
         s["route"] = "web"
         yield f"*Searching the web — {reason}.*\n\n"
-        # Queue the query so the offline indexer can back-fill the local KB and
+        # Queue the topic so the offline indexer can back-fill the local KB and
         # the same question is answered locally next time.
-        try:
-            with open(config.INDEXING_QUEUE_FILE, "a", encoding="utf-8") as f:
-                f.write(f"{intent.get('search_query') or query}\n")
-        except Exception as e:
-            logging.debug(f"Failed to enqueue for indexing: {e}")
+        _enqueue_for_indexing(_build_search_query(query, intent))
         yield from web_answer(query, intent, q_emb, stats=s)
 
     if go_web:

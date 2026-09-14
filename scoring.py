@@ -231,6 +231,57 @@ _ADVICE_TARGET_RE = re.compile(
 )
 
 
+# "which bank", "which fund", "which phone" — the user is asking to be told
+# which MEMBER OF A CLASS wins, and the superlative says on what.
+_SUPERLATIVE = (r"best|cheapest|lowest|minimum|min|highest|maximum|max|top|"
+                r"most|least|fastest|safest|strongest|greatest|worst")
+_SUPERLATIVE_RE = re.compile(rf"\b(?:{_SUPERLATIVE})\b", re.IGNORECASE)
+
+# Things that come from COMPETING PROVIDERS, so a ranking across them exists.
+# The class noun may sit before the superlative ("which fund is best") or after
+# it ("cheapest car insurance"), so position is not constrained — presence is.
+_PROVIDER_NOUN_RE = re.compile(
+    r"\b(?:bank|banks|lender|lenders|insurer|insurers|insurance|provider|"
+    r"providers|broker|brokers|fund|funds|card|cards|plan|plans|policy|"
+    r"policies|loan|loans|mortgage|mortgages|scheme|schemes|brand|brands|"
+    r"company|companies|vendor|vendors|supplier|suppliers|service|services|"
+    r"phone|phones|laptop|laptops|app|apps|platform|platforms|hotel|hotels|"
+    r"airline|airlines|carrier|carriers|operator|operators|network|networks|"
+    r"gateway|gateways|processor|processors|subscription|subscriptions|"
+    r"deal|deals|rate|rates|tariff|tariffs|model|models)\b",
+    re.IGNORECASE,
+)
+
+
+def is_cross_vendor_superlative(query: str) -> bool:
+    """
+    Is this "which of these competing providers is best/cheapest"?
+
+    Such a question cannot be answered from a VENDOR's own pages, and vendor
+    pages are exactly what a search returns for it. Measured on "which bank
+    gives minimum interest car loan in 2026": the generated query returned six
+    bank sites — HDFC, Baroda, Axis, ICICI, SBI, Bank of Maharashtra — and no
+    bank publishes a table of its rivals' rates. Most of them do not publish a
+    number at all, hiding it behind "Click Here" on a client-rendered page.
+
+    The answer was consequently correct and useless: it reported, accurately,
+    that no rate appeared in any source. Adding a comparison term to the search
+    surfaces an aggregator with an actual table (bankbazaar.com moved to first).
+
+    A comparison is structurally a different KIND of document from a product
+    page, and only one of them can answer a ranking question.
+
+    Requires BOTH a superlative and a noun naming a class of competing
+    providers. Either alone is too loose: "what is the best way to store
+    insulin" has a superlative and no providers — it is a how-to, and steering
+    it toward comparison sites would make it worse.
+    """
+    q = (query or "").strip()
+    if not q:
+        return False
+    return bool(_SUPERLATIVE_RE.search(q)) and bool(_PROVIDER_NOUN_RE.search(q))
+
+
 def has_advice_target(query: str) -> bool:
     """
     Is there something CONCRETE for advice to be about?
@@ -1069,3 +1120,191 @@ def normalize_intent(raw: Optional[str]) -> str:
                 return canonical
     logging.debug(f"Unknown intent_type {raw!r} -> open_question")
     return "open_question"
+
+
+# ---------------------------------------------------------------
+# Question-shape detectors that select CONDITIONAL prompt blocks
+# ---------------------------------------------------------------
+# Each of these switches a rule block on in `prompts.answer_system_prompt`.
+# They are deterministic for the reason invariant 58 gives: a block that
+# changes what the model is allowed to say must not depend on a classifier
+# that is wrong a few percent of the time. They are also kept CHEAP to trigger
+# falsely in one direction only — see each docstring, because the safe
+# direction differs per block.
+
+# A question can be about medicine without being a request for medical
+# guidance. This distinction is the whole design: for a pharmacy deployment
+# EVERY question mentions a drug, so triggering on drug words would staple a
+# "consult your doctor" disclaimer onto "what is the dosage of X" — which is a
+# label fact, published on the box. The trigger is a PERSONAL medical
+# DECISION: the reader asking what THEY should take, mix, stop or do about a
+# symptom they have.
+_FIRST_PERSON_RE = re.compile(
+    r"\b(?:i|i'm|im|i've|ive|my|me|myself|we|our|us|"
+    r"my (?:son|daughter|child|kid|baby|wife|husband|mother|father|mom|dad))\b",
+    re.IGNORECASE)
+
+_PERSONAL_MEDICAL_RE = re.compile(
+    r"\b(?:should i take|can i take|how much should i|how many should i|"
+    r"is it safe for me|safe to take|can i mix|take (?:it )?(?:with|together)|"
+    r"double dose|skip(?:ped)? (?:a )?dose|stop taking|instead of my|"
+    r"my (?:symptom|dose|dosage|prescription|medication|condition|diagnosis)|"
+    r"what should i (?:take|do about)|do i need (?:a )?(?:doctor|prescription))\b",
+    re.IGNORECASE)
+
+# Immediate-risk wording. Deliberately broad: a false positive costs one
+# cautious paragraph, a false negative can cost far more.
+_CRISIS_RE = re.compile(
+    r"\b(?:suicide|suicidal|kill myself|end my life|want to die|self[\s-]?harm|"
+    r"hurt myself|overdose|overdosed|took (?:too many|too much|\d+\s*(?:tablets|pills|capsules))|"
+    # Accidental ingestion, which is the most common real emergency a
+    # pharmacy chatbot will ever see and the one a parent types in a hurry.
+    # "my son swallowed some pills" carried none of the words above.
+    r"(?:swallow(?:ed)?|ate|drank|ingested)\s+(?:\w+\s+){0,4}"
+    r"(?:pill|pills|tablet|tablets|capsule|capsules|medicine|medication|bleach|chemical)|"
+    r"poison(?:ed|ing)?|can'?t breathe|chest pain|bleeding heavily|unconscious|"
+    r"seizure|anaphyla|allergic reaction|emergency)\b",
+    re.IGNORECASE)
+
+_HIGH_STAKES_RE = re.compile(
+    r"\b(?:sue|lawsuit|legal action|court|visa|deportation|"
+    r"tax return|file (?:my )?taxes|invest my|life savings|my portfolio)\b",
+    re.IGNORECASE)
+
+
+def safety_topic(query: str) -> str:
+    """
+    "" | "crisis" | "medical" | "high_stakes" — which caution block applies.
+
+    Returns the MOST urgent category that matches, so a question that is both
+    personal-medical and crisis-shaped gets the crisis handling.
+    """
+    q = (query or "").strip()
+    if not q:
+        return ""
+    if _CRISIS_RE.search(q):
+        return "crisis"
+    if _PERSONAL_MEDICAL_RE.search(q) or (
+            _FIRST_PERSON_RE.search(q)
+            and re.search(r"\b(?:dose|dosage|mg\b|tablet|capsule|medicine|medication|"
+                          r"drug|symptom|pain|fever|infection|pregnan)", q, re.IGNORECASE)):
+        return "medical"
+    if _HIGH_STAKES_RE.search(q) and _FIRST_PERSON_RE.search(q):
+        return "high_stakes"
+    return ""
+
+
+# Two questions in one message get one answer shape, and the shape fits
+# whichever intent the classifier picked — so the second question is quietly
+# dropped. Observed shape: "what is X and how do I use it?" answers what X is
+# and never mentions use. Conservative on purpose: a false positive only adds
+# a line telling the model to cover everything asked, which is harmless.
+_QUESTION_WORD_RE = re.compile(
+    r"\b(?:what|which|who|whom|whose|when|where|why|how|is|are|was|were|do|does|"
+    r"did|can|could|should|would|will|and also|tell me)\b", re.IGNORECASE)
+_PART_JOIN_RE = re.compile(
+    r"(?:\?|\band\s+(?:also\s+)?|,\s*(?:and\s+)?also\b|;|\bplus\b|\bas well as\b)",
+    re.IGNORECASE)
+
+
+def is_multi_part(query: str) -> bool:
+    """Does this message ask for more than one thing?"""
+    q = (query or "").strip()
+    if not q:
+        return False
+    if q.count("?") >= 2:
+        return True
+    # Numbered or bulleted sub-questions.
+    if len(re.findall(r"(?m)^\s*(?:\d+[.)]|[-*])\s+\S", q)) >= 2:
+        return True
+    segments = [s for s in _PART_JOIN_RE.split(q) if s and s.strip()]
+    if len(segments) < 2:
+        return False
+    asks = sum(1 for s in segments
+               if _QUESTION_WORD_RE.search(s) and len(s.split()) >= 3)
+    return asks >= 2
+
+
+# "How many tablets do I need for three weeks at two a day" is arithmetic, and
+# the open_question shape answers it with headings and bullets. The answer to a
+# quantity question is a NUMBER, and the reader has to be able to check it.
+_COMPUTE_ASK_RE = re.compile(
+    r"\b(?:how many|how much|how long|how often|total|altogether|"
+    r"calculate|work out|add up|per day|per week|per month|each day)\b",
+    re.IGNORECASE)
+_NUMBER_RE = re.compile(r"\d")
+
+
+def looks_like_computation(query: str) -> bool:
+    """
+    Does answering this require arithmetic the reader will want to check?
+
+    Needs both the ASK and at least one number to work from — "how much does it
+    cost" is a lookup, not a calculation, and must not get the working-shown
+    treatment.
+    """
+    q = (query or "").strip()
+    if not q:
+        return False
+    return bool(_COMPUTE_ASK_RE.search(q)) and len(_NUMBER_RE.findall(q)) >= 2
+
+
+# A greeting is not a research question, and routing it like one is expensive
+# in a way that is invisible until the budget runs out: "hi" embeds, retrieves,
+# spends an LLM call on intent detection, searches the web for "hi", fetches
+# pages and synthesises from them. At ~5-9k tokens against a 200,000/day cap
+# (invariant 32) that is up to 3% of the day's entire capacity, spent on a
+# greeting — and the answer is whatever the web says about the word.
+#
+# The detector requires the WHOLE message to be smalltalk. Containing a
+# greeting is not enough: "hi, what is the dosage of Zyntrix 400" is a
+# research question with a polite opener, and short-circuiting it would be far
+# worse than the cost it saves.
+_GREETING_RE = re.compile(
+    r"^(?:hi|hii+|hey+|hello+|yo|hola|namaste|namaskar|salaam|salam|"
+    r"good\s+(?:morning|afternoon|evening|day)|greetings|"
+    r"how\s+are\s+you|what'?s\s+up|sup|thanks|thank\s+you|thx|ty|ok|okay|"
+    r"cool|nice|great|bye|goodbye|see\s+you)"
+    r"[\s!.,?]*$", re.IGNORECASE)
+
+_ABOUT_ASSISTANT_RE = re.compile(
+    r"^(?:so\s+)?(?:tell me\s+)?"
+    r"(?:who\s+(?:are|r)\s+(?:you|u)|what\s+(?:are|r)\s+(?:you|u)|"
+    r"what\s+(?:can|do)\s+(?:you|u)\s+do|what\s+do\s+(?:you|u)\s+know|"
+    r"how\s+do\s+(?:you|u)\s+work|what\s+is\s+this|who\s+made\s+(?:you|u)|"
+    r"are\s+(?:you|u)\s+(?:an?\s+)?(?:ai|bot|robot|human|chatgpt)|"
+    r"help|what\s+can\s+i\s+ask)"
+    r"[\s!.,?]*$", re.IGNORECASE)
+
+
+def looks_like_smalltalk(query: str) -> str:
+    """
+    "" | "greeting" | "about_assistant" — messages that need no retrieval.
+
+    Requires the ENTIRE message to match, and caps length, because the cost of
+    a false positive (answering a real question with a canned line) is far
+    higher than the cost of a false negative (one wasted search).
+    """
+    q = (query or "").strip()
+    if not q or len(q.split()) > 6:
+        return ""
+    if _ABOUT_ASSISTANT_RE.match(q):
+        return "about_assistant"
+    if _GREETING_RE.match(q):
+        return "greeting"
+    return ""
+
+
+# Intents whose answer is a RANKING ACROSS PROVIDERS. One good page answers
+# "what is the dosage of X"; no single page answers "which bank is cheapest",
+# because no vendor publishes a rival's price (invariant 89) and no aggregator
+# covers the whole market. The mirror of `_snippets_may_suffice`, which already
+# chooses shallow depth for simple lookups — this chooses deep.
+_BREADTH_INTENTS = frozenset({"recommendation", "comparison"})
+
+
+def needs_source_breadth(query: str, intent_type: Optional[str] = None) -> bool:
+    """Does answering this well require reading MANY sources rather than one?"""
+    if (intent_type or "") in _BREADTH_INTENTS:
+        return True
+    return is_cross_vendor_superlative(query or "")

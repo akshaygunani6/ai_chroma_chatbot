@@ -36,7 +36,7 @@ import sys
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 import config
-from retrieval import contextualize, chunk_header
+from retrieval import contextualize, chunk_header, strip_header
 
 BATCH = 64
 
@@ -81,7 +81,21 @@ def backfill(dry_run: bool = False, reembed: bool = True) -> int:
     for cid, doc, meta in zip(ids, docs, metas):
         meta = meta or {}
         url = meta.get("source") or ""
-        updated = contextualize(doc or "", url=url, topic=meta.get("topic") or "")
+        # Strip whatever header is there before writing the right one.
+        # `contextualize` is idempotent only against an IDENTICAL header, so a
+        # chunk carrying a WRONG one — the query-shaped headers that poisoned
+        # this store — would otherwise get a second header stacked on top of
+        # the first rather than repaired. Stripping first also makes a re-run a
+        # true no-op regardless of what the previous run wrote.
+        # `topic` is NOT passed, for the same reason the indexer stopped
+        # passing it (invariant 91): that metadata field holds the SEARCH QUERY
+        # that found the page, not a property of the page. `_usable_topic`
+        # catches the question-shaped ones, but a short noun-phrase query slips
+        # through it — "How to Gain Muscle — body physique improvement tips —
+        # healthline.com" survived the first repair pass because those four
+        # words read like a descriptor. The page's own identity comes from its
+        # URL slug; the query has no business in its header at all.
+        updated = contextualize(strip_header(doc or ""), url=url)
         if updated != doc:
             changed_ids.append(cid)
             changed_docs.append(updated)

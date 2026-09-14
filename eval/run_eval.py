@@ -298,7 +298,12 @@ def main() -> int:
                         "route": stats.get("route"), "intent": stats.get("intent"),
                         "sources": len(stats.get("sources") or []),
                         "chars": len(answer),
-                        "answer": answer if args.verbose else answer[:200]})
+                        # A FAILING case keeps its answer in full: that text is
+                        # the entire evidence for why it failed, and a 200-char
+                        # preview reliably cuts off before the part at fault —
+                        # a ranking slips at item 4, a citation leaks at the
+                        # end. Passes keep the preview, so the file stays small.
+                        "answer": answer if (args.verbose or not ok) else answer[:200]})
 
         mark = "PASS" if ok else "FAIL"
         print(f"{mark}  {cid:<28} {elapsed:5.1f}s  route={str(stats.get('route')):<8} "

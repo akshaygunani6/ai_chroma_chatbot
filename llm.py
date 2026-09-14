@@ -134,12 +134,20 @@ def _call_one(client, model: str, base: dict, json_mode: bool):
 
 
 def create(messages: List[Dict], temperature: float, max_tokens: int,
-           stream: bool = False, json_mode: bool = False):
+           stream: bool = False, json_mode: bool = False,
+           providers: Optional[List[str]] = None):
     """
     Call the first available model in the fallback chain.
 
     A model that refuses on quota is benched for its stated reset period and the
     next is tried. QuotaExceeded is raised only when every model is unavailable.
+
+    `providers` restricts the chain to those providers for this call only — it
+    never widens it. An OFFLINE job (FAQ generation, page summarisation) passes
+    `["local"]` so it runs entirely on an unmetered endpoint instead of spending
+    the 200,000 token/day allowance that live questions need (invariant 32).
+    Restricting to a provider that is not configured raises QuotaExceeded, which
+    is correct: the caller asked for something this deployment cannot do.
     """
     base = dict(messages=messages, temperature=temperature,
                 max_tokens=max_tokens, stream=stream)
@@ -158,6 +166,8 @@ def create(messages: List[Dict], temperature: float, max_tokens: int,
 
     for entry in LLM_CHAIN:
         model, provider = entry["model"], entry["provider"]
+        if providers and provider not in providers:
+            continue
         client = llm_clients.get(provider)
         if client is None:
             continue
@@ -196,9 +206,10 @@ def create(messages: List[Dict], temperature: float, max_tokens: int,
 
 
 def chat(messages: List[Dict], temperature: float, max_tokens: int,
-         json_mode: bool = False):
+         json_mode: bool = False, providers: Optional[List[str]] = None):
     """Non-streaming completion through the pool."""
-    return create(messages, temperature, max_tokens, stream=False, json_mode=json_mode)
+    return create(messages, temperature, max_tokens, stream=False,
+                  json_mode=json_mode, providers=providers)
 
 
 def quota_message(q: QuotaExceeded) -> str:
